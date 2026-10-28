@@ -1,0 +1,272 @@
+"""Typed data models shared across the scraping, filtering and matching pipeline.
+
+Using dataclasses (with ``__slots__``-free defaults) keeps the in-memory
+representation predictable and JSON-serialisable for the Streamlit UI layer.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, date
+from typing import List, Optional, Dict, Any
+
+
+# ---------------------------------------------------------------------------
+# Profile models
+# ---------------------------------------------------------------------------
+@dataclass
+class Project:
+    """A project the candidate worked on, with its tech stack and impact."""
+
+    name: str = ""
+    description: str = ""
+    tech_stack: List[str] = field(default_factory=list)
+    role: str = ""
+    duration: str = ""
+    team_size: int = 0
+    impact: str = ""
+
+    def to_prompt_context(self) -> str:
+        parts = [f"- Project: {self.name or 'Untitled'}"]
+        if self.role:
+            parts.append(f"  Role: {self.role}")
+        if self.duration:
+            parts.append(f"  Duration: {self.duration}")
+        if self.tech_stack:
+            parts.append(f"  Tech Stack: {', '.join(self.tech_stack)}")
+        if self.description:
+            parts.append(f"  Description: {self.description}")
+        if self.impact:
+            parts.append(f"  Impact: {self.impact}")
+        return "\n".join(parts)
+
+
+@dataclass
+class SkillProficiency:
+    """A skill with an inferred proficiency level."""
+
+    skill: str = ""
+    level: str = "intermediate"  # beginner | intermediate | advanced | expert
+
+    def to_prompt_context(self) -> str:
+        return f"{self.skill} ({self.level})"
+
+
+@dataclass
+class UserProfile:
+    """Structured representation of a candidate extracted from their resume."""
+
+    core_skills: List[str] = field(default_factory=list)
+    years_of_experience: float = 0.0
+    preferred_job_titles: List[str] = field(default_factory=list)
+    preferred_location: str = ""
+    raw_text: str = ""
+    summary: str = ""
+    # --- Smart-matching fields (populated by the enhanced extractor) ---
+    projects: List[Project] = field(default_factory=list)
+    skill_proficiencies: List[SkillProficiency] = field(default_factory=list)
+    domain_expertise: List[str] = field(default_factory=list)
+    seniority_level: str = ""  # junior | mid | senior | lead | architect | manager
+    key_achievements: List[str] = field(default_factory=list)
+    leadership_experience: str = ""
+    certifications: List[str] = field(default_factory=list)
+    education: str = ""
+
+    def to_prompt_context(self) -> str:
+        """Compact text rendering of the profile for LLM prompts."""
+        skills = ", ".join(self.core_skills) or "N/A"
+        titles = ", ".join(self.preferred_job_titles) or "N/A"
+        lines = [
+            f"Core Skills: {skills}",
+            f"Years of Experience: {self.years_of_experience}",
+            f"Preferred Job Titles: {titles}",
+            f"Preferred Location: {self.preferred_location or 'N/A'}",
+            f"Candidate Summary: {self.summary or 'N/A'}",
+        ]
+        if self.seniority_level:
+            lines.append(f"Seniority Level: {self.seniority_level}")
+        if self.skill_proficiencies:
+            profs = ", ".join(s.to_prompt_context() for s in self.skill_proficiencies)
+            lines.append(f"Skill Proficiencies: {profs}")
+        if self.domain_expertise:
+            lines.append(f"Domain Expertise: {', '.join(self.domain_expertise)}")
+        if self.projects:
+            lines.append("Projects:")
+            for p in self.projects:
+                lines.append(p.to_prompt_context())
+        if self.key_achievements:
+            lines.append("Key Achievements: " + "; ".join(self.key_achievements))
+        if self.leadership_experience:
+            lines.append(f"Leadership Experience: {self.leadership_experience}")
+        if self.certifications:
+            lines.append("Certifications: " + ", ".join(self.certifications))
+        if self.education:
+            lines.append(f"Education: {self.education}")
+        return "\n".join(lines)
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        return data
+
+
+# ---------------------------------------------------------------------------
+# Job models
+# ---------------------------------------------------------------------------
+@dataclass
+class JobPosting:
+    """A normalised job listing returned by any platform scraper."""
+
+    title: str = ""
+    company: str = ""
+    platform: str = ""
+    url: str = ""
+    description: str = ""
+    location: str = ""
+    posted_date: Optional[date] = None
+    posted_days_ago: Optional[int] = None
+    is_agency: bool = False
+    agency_name: Optional[str] = None
+    evergreen_flag: bool = False
+    ats_verified: Optional[bool] = None  # None = not checked, True/False after ATS cross-check
+    ats_note: str = ""
+    raw_metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def age_days(self) -> Optional[int]:
+        """Best-effort age in days, preferring an explicit value then the date."""
+        if self.posted_days_ago is not None:
+            return self.posted_days_ago
+        if self.posted_date:
+            delta = (datetime.utcnow().date() - self.posted_date).days
+            return max(delta, 0)
+        return None
+
+    def to_prompt_context(self) -> str:
+        """Compact text rendering of the job for LLM matching prompts."""
+        return (
+            f"Job Title: {self.title}\n"
+            f"Company: {self.company}\n"
+            f"Location: {self.location or 'N/A'}\n"
+            f"Platform: {self.platform}\n"
+            f"Description: {self.description[:2500]}"
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["posted_date"] = self.posted_date.isoformat() if self.posted_date else None
+        data["age_days"] = self.age_days
+        return data
+
+
+@dataclass
+class GhostFlag:
+    """A single reason a job was classified as a likely ghost job."""
+
+    reason: str
+    detail: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Smart matching models
+# ---------------------------------------------------------------------------
+@dataclass
+class DimensionScore:
+    """Score for a single matching dimension."""
+
+    name: str
+    score: int  # 0-100
+    weight: int  # percentage weight
+    detail: str = ""
+
+    @property
+    def weighted_contribution(self) -> float:
+        return (self.score * self.weight) / 100.0
+
+
+@dataclass
+class GapItem:
+    """A single gap or improvement suggestion for a job."""
+
+    category: str  # critical_skill | proficiency | project | experience | domain | soft_skill
+    description: str
+    suggestion: str = ""
+
+
+@dataclass
+class GapAnalysis:
+    """Gap analysis and improvement suggestions for a single job."""
+
+    critical_skill_gaps: List[str] = field(default_factory=list)
+    proficiency_gaps: List[str] = field(default_factory=list)
+    project_gaps: List[str] = field(default_factory=list)
+    experience_gaps: List[str] = field(default_factory=list)
+    domain_gaps: List[str] = field(default_factory=list)
+    soft_skill_gaps: List[str] = field(default_factory=list)
+    improvement_suggestions: List[str] = field(default_factory=list)
+
+    @property
+    def has_gaps(self) -> bool:
+        return bool(
+            self.critical_skill_gaps
+            or self.proficiency_gaps
+            or self.project_gaps
+            or self.experience_gaps
+            or self.domain_gaps
+            or self.soft_skill_gaps
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class MatchResult:
+    """The output of the semantic matching layer for a single job."""
+
+    job: JobPosting
+    score: int = 0  # 0-100
+    justification: str = ""
+    is_ghost: bool = False
+    ghost_reasons: List[GhostFlag] = field(default_factory=list)
+    # --- Smart-matching fields ---
+    dimension_scores: List[DimensionScore] = field(default_factory=list)
+    selection_probability: str = ""  # High | Medium | Low
+    confidence: str = ""  # High | Medium | Low
+    key_strengths: List[str] = field(default_factory=list)
+    verdict: str = ""
+    gap_analysis: Optional[GapAnalysis] = None
+
+    @property
+    def score_percent(self) -> int:
+        return max(0, min(100, int(self.score)))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "title": self.job.title,
+            "company": self.job.company,
+            "platform": self.job.platform,
+            "score": self.score_percent,
+            "justification": self.justification,
+            "url": self.job.url,
+            "is_ghost": self.is_ghost,
+            "ghost_reasons": [r.reason for r in self.ghost_reasons],
+            "location": self.job.location,
+            "selection_probability": self.selection_probability,
+            "confidence": self.confidence,
+            "key_strengths": self.key_strengths,
+            "verdict": self.verdict,
+            "dimension_scores": [
+                {"name": d.name, "score": d.score, "weight": d.weight, "detail": d.detail}
+                for d in self.dimension_scores
+            ],
+            "gap_analysis": self.gap_analysis.to_dict() if self.gap_analysis else None,
+        }
+
+
+@dataclass
+class ScrapeResult:
+    """Aggregate result returned by a platform scraper."""
+
+    platform: str
+    jobs: List[JobPosting] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
