@@ -1,16 +1,18 @@
 # Profile-Based Job Searcher (Anti-Ghost-Job Engine)
 
-A production-ready Streamlit application that scrapes, parses, and filters job
-listings to match a candidate's resume, while **explicitly eliminating ghost
-jobs**. Powered by the Groq API (`qwen/qwen3.8-27b`) for resume parsing and
-semantic match scoring.
+A Streamlit application that searches public job listings across multiple
+boards, compares them with a candidate's resume, and flags listings that may be
+stale or low quality. Powered by the Groq API (`qwen/qwen3.8-27b`) for resume
+parsing and semantic match scoring.
 
 ## Features
 
 - **Resume parsing** — upload a PDF/DOCX; the Groq LLM extracts core skills,
   years of experience, preferred titles, and preferred location as strict JSON.
 - **Multi-board scraping** — Naukri, LinkedIn, Hirist, Shine, Indeed, FoundIt,
-  and Glassdoor via modular, object-oriented scrapers (requests + Selenium fallback).
+  Glassdoor, and HireMee via modular scrapers (requests + optional Selenium).
+- **Search controls** — override resume-extracted titles, skills, and location
+  before searching.
 - **Anti-ghost-job engine**
   - *Age filter* — drops jobs older than 14 days (~2 weeks).
   - *Evergreen filter* — flags permanently/evergreen-reposted roles.
@@ -26,7 +28,7 @@ semantic match scoring.
     clear application / next-step instructions.
 - **Semantic matching** — Groq scores each verified job 0–100 with a
   one-sentence justification.
-- **Results UI** — sorted dataframe + detail cards with clickable links, and a
+- **Results UI** — ranked results, match details, downloadable CSV, and a
   collapsible "Ghost Jobs" expander for transparency.
 
 ## Project Structure
@@ -73,15 +75,23 @@ via Selenium Manager. For headless servers, Chrome must still be installed.
 streamlit run app.py
 ```
 
-1. Set your **Groq API key** in `config.py` or the `.env` file (see `.env.example`).
+1. Copy `.env.example` to `.env` and set `GROQ_API_KEY` to your **Groq API key**
+   in `.env` (not in `.env.example`), or enter the key in the app's sidebar.
 2. **Upload** your resume (PDF or DOCX).
-3. **Select** target platforms.
-4. Click **Run Match**.
+3. Optionally override the job titles, skills, or location in the sidebar.
+4. **Select** target platforms and click **Run Match**.
+5. Download the ranked matches as a CSV from the results section.
+
+The board login settings are optional and should only be configured when you
+have permission to use them. The application sends resume text to Groq for
+profile extraction and match scoring; do not upload sensitive information
+unless you are comfortable with that processing. Keep `.env` private; it is
+excluded from Git.
 
 ## Groq API
 
-Get a key at <https://console.groq.com>. Set it as `GROQ_API_KEY` in `config.py`
-or the `.env` file (see `.env.example`). The app uses the OpenAI-compatible
+Get a key at <https://console.groq.com>. Set it as `GROQ_API_KEY` in your `.env`
+file (see `.env.example`). The app uses the OpenAI-compatible
 chat-completions endpoint with JSON mode (`response_format: json_object`) and
 explicit schema instructions to guarantee predictable parsing. The default
 completion limits are 900 tokens for profile extraction and 700 tokens for

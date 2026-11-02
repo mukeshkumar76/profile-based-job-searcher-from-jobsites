@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List
 
 try:
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 except Exception:  # pragma: no cover - dotenv is optional at runtime
     pass
 
@@ -22,7 +23,7 @@ except Exception:  # pragma: no cover - dotenv is optional at runtime
 # Groq / LLM configuration
 # ---------------------------------------------------------------------------
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_DEFAULT_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
 GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_TIMEOUT", "60"))
 # Keep each completion below the free/on-demand 1,000 output-token quota. These

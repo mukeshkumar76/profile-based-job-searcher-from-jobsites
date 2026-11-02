@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import List
+from typing import Callable, List, Optional
 
 from config import (
     HIGH_PROBABILITY_THRESHOLD,
@@ -45,15 +45,26 @@ class JobMatcher:
 
     def __init__(self, client: GroqClient) -> None:
         self._client = client
+        # Number of jobs whose scoring failed in the last ``match`` call, so the
+        # UI can explain why jobs are missing instead of silently hiding them.
+        self.failed_count = 0
 
-    def match(self, profile: UserProfile, jobs: List[JobPosting]) -> List[MatchResult]:
+    def match(
+        self,
+        profile: UserProfile,
+        jobs: List[JobPosting],
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> List[MatchResult]:
         profile_context = profile.to_prompt_context()
         results: List[MatchResult] = []
+        self.failed_count = 0
         for idx, job in enumerate(jobs):
             # Space out LLM calls to stay under the Groq free-tier rate limit.
             if idx > 0:
                 time.sleep(MATCH_SCORE_INTERVAL)
             results.append(self._score_one(profile_context, job))
+            if progress_cb is not None:
+                progress_cb(idx + 1, len(jobs))
         # Only keep jobs that meet the minimum match score. This excludes
         # 0-scoring fallbacks (e.g. LLM failures) and weak matches.
         results = [r for r in results if r.score_percent >= MIN_MATCH_SCORE]
@@ -153,9 +164,9 @@ class JobMatcher:
         )
 
     # ------------------------------------------------------------------
-    @staticmethod
-    def _fallback_result(job: JobPosting, message: str) -> MatchResult:
+    def _fallback_result(self, job: JobPosting, message: str) -> MatchResult:
         """Return a degraded result when the LLM call fails."""
+        self.failed_count += 1
         return MatchResult(
             job=job,
             score=0,

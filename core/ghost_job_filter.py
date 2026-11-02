@@ -112,7 +112,9 @@ class GhostJobFilter:
                 job.title,
                 age,
             )
-        if age >= self.config.max_job_age_days:
+        # Strictly greater-than: matches the "Older than N days" label and lets
+        # unknown-date jobs (assumed to be exactly the default age) through.
+        if age > self.config.max_job_age_days:
             flags.append(
                 GhostFlag(
                     reason=f"Older than {self.config.max_job_age_days} days",

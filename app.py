@@ -33,7 +33,6 @@ import streamlit as st
 from config import (
     GROQ_API_KEY,
     GROQ_DEFAULT_MODEL,
-    MIN_MATCH_SCORE,
     SUPPORTED_PLATFORMS,
     AppConfig,
 )
@@ -44,7 +43,7 @@ from core.models import JobPosting, MatchResult, UserProfile
 from core.profile_extractor import ProfileExtractor
 from core.scrapers import SCRAPER_REGISTRY
 from utils.file_parser import FileParseError, extract_text_from_bytes
-from utils.web_utils import build_session
+from utils.job_search import apply_search_preferences, matches_csv
 
 logging.basicConfig(
     level=logging.INFO,
@@ -73,11 +72,41 @@ st.caption("Scrape • Verify • Smart-Match — with an explicit anti-ghost-jo
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ Configuration")
+    groq_api_key_input = st.text_input(
+        "Groq API key",
+        type="password",
+        help="Enter your key here, or set GROQ_API_KEY in the project's .env file.",
+    )
     groq_model = st.text_input("Groq Model", value=GROQ_DEFAULT_MODEL)
     platforms = st.multiselect(
         "Target Platforms",
         options=SUPPORTED_PLATFORMS,
-        default=["Naukri", "LinkedIn", "Hirist", "Shine", "Indeed", "FoundIt", "Glassdoor", "HireMee"],
+        default=[
+            "Naukri",
+            "LinkedIn",
+            "Hirist",
+            "Shine",
+            "Indeed",
+            "FoundIt",
+            "Glassdoor",
+            "HireMee",
+        ],
+    )
+    st.subheader("Search preferences")
+    title_override = st.text_input(
+        "Job titles",
+        placeholder="Backend Engineer, Python Developer",
+        help="Comma-separated. Leave blank to use titles extracted from your resume.",
+    )
+    skills_override = st.text_input(
+        "Skills",
+        placeholder="Python, Django, PostgreSQL",
+        help="Comma-separated. Leave blank to use skills extracted from your resume.",
+    )
+    location_override = st.text_input(
+        "Preferred location",
+        placeholder="Bengaluru or Remote",
+        help="Leave blank to use the location extracted from your resume.",
     )
     max_jobs = st.slider(
         "Max jobs per platform", min_value=5, max_value=40, value=15, step=5
@@ -112,7 +141,7 @@ uploaded = st.file_uploader(
 
 def build_config() -> AppConfig:
     return AppConfig(
-        groq_api_key=GROQ_API_KEY,
+        groq_api_key=groq_api_key_input.strip() or GROQ_API_KEY,
         groq_model=groq_model,
         platforms=platforms,
         use_selenium=use_selenium,
@@ -375,6 +404,12 @@ def render_results(results: List[MatchResult], ghost_jobs: List[JobPosting]) -> 
     if not results:
         st.info("No verified matching jobs to display.")
     else:
+        st.download_button(
+            "Download matches as CSV",
+            data=matches_csv(results),
+            file_name="job-matches.csv",
+            mime="text/csv",
+        )
         page_size = st.selectbox(
             "Matches per page",
             options=[5, 10, 20],
@@ -464,8 +499,8 @@ def run_pipeline() -> None:
     config = build_config()
     if not config.groq_api_key:
         st.error(
-            "A Groq API key is required. Set GROQ_API_KEY in config.py or "
-            "the .env file (see .env.example)."
+            "A Groq API key is required. Enter it in the sidebar, or set "
+            "GROQ_API_KEY in the project's .env file."
         )
         return
     if not config.platforms:
@@ -487,6 +522,13 @@ def run_pipeline() -> None:
     except LLMError as exc:
         st.error(f"Profile extraction failed: {exc}")
         return
+    except Exception as exc:  # noqa: BLE001 - never crash the UI
+        logger.exception("Unexpected profile extraction error")
+        st.error(f"Profile extraction failed unexpectedly: {exc}")
+        return
+    apply_search_preferences(
+        profile, title_override, skills_override, location_override
+    )
     progress.progress(0.15, text="✅ Profile extracted.")
 
     render_profile(profile)
@@ -565,18 +607,21 @@ def run_pipeline() -> None:
     # --- 4. Smart semantic matching ---
     status.info("🧠 Smart-matching with Groq LLM (multi-dimensional analysis)…")
     matcher = JobMatcher(client)
-    total = len(clean_jobs)
-    results: List[MatchResult] = []
-    for idx, job in enumerate(clean_jobs):
-        results.append(matcher._score_one(profile.to_prompt_context(), job))
+
+    def on_match_progress(processed: int, total: int) -> None:
         progress.progress(
-            0.72 + 0.25 * ((idx + 1) / max(total, 1)),
-            text=f"Scoring {idx + 1}/{total}…",
+            0.72 + 0.25 * (processed / max(total, 1)),
+            text=f"Scoring {processed}/{total}…",
         )
-    # Only keep jobs that meet the minimum match score. This excludes
-    # 0-scoring fallbacks (e.g. LLM failures) and weak matches.
-    results = [r for r in results if r.score_percent >= MIN_MATCH_SCORE]
-    results.sort(key=lambda r: r.score_percent, reverse=True)
+
+    # match() paces Groq calls, drops jobs below MIN_MATCH_SCORE and sorts.
+    results = matcher.match(profile, clean_jobs, progress_cb=on_match_progress)
+    if matcher.failed_count:
+        st.warning(
+            f"{matcher.failed_count} of {len(clean_jobs)} job(s) could not be "
+            "scored (Groq error or rate limit) and are not shown. Check the "
+            "server logs, or retry with fewer jobs per platform."
+        )
 
     progress.progress(1.0, text="✅ Done.")
     status.success("Pipeline complete.")

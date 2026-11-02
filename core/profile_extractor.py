@@ -31,7 +31,7 @@ class ProfileExtractor:
                 tech_stack=p.get("tech_stack", []),
                 role=p.get("role", ""),
                 duration=p.get("duration", ""),
-                team_size=int(p.get("team_size", 0) or 0),
+                team_size=p.get("team_size", 0),
                 impact=p.get("impact", ""),
             )
             for p in data.get("projects", [])

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -156,6 +157,15 @@ class GroqClient:
         return max(0, min(100, score))
 
     @staticmethod
+    def _safe_int(value: Any, default: int = 0) -> int:
+        """Coerce LLM output like 4, "4", "4-5" or "~6 people" to an int."""
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            match = re.search(r"\d+", str(value or ""))
+            return int(match.group(0)) if match else default
+
+    @staticmethod
     def _str_list(value: Any) -> List[str]:
         """Coerce a value to a list of non-empty strings."""
         if not isinstance(value, list):
@@ -253,7 +263,7 @@ class GroqClient:
                     "tech_stack": self._str_list(p.get("tech_stack")),
                     "role": str(p.get("role", "") or "").strip(),
                     "duration": str(p.get("duration", "") or "").strip(),
-                    "team_size": int(p.get("team_size", 0) or 0),
+                    "team_size": self._safe_int(p.get("team_size")),
                     "impact": str(p.get("impact", "") or "").strip(),
                 }
             )
