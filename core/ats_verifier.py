@@ -238,6 +238,10 @@ class ATSVerifier:
         # connection can never poison subsequent verifications.
         self._session_gen = 0
 
+    def close(self) -> None:
+        """Close this verifier's HTTP session after its worker has finished."""
+        self._session.close()
+
     def verify(self, job: JobPosting) -> Optional[bool]:
         """Return True if a corporate careers page mentioning the role is found.
 

@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import logging
 
-from core.llm_client import GroqClient, LLMError
+from core.llm_client import AzureOpenAIClient, LLMError
 from core.models import Project, SkillProficiency, UserProfile
 
 logger = logging.getLogger(__name__)
 
 
 class ProfileExtractor:
-    """Uses the Groq LLM to parse a resume into a structured ``UserProfile``."""
+    """Uses Azure OpenAI to parse a resume into a structured ``UserProfile``."""
 
-    def __init__(self, client: GroqClient) -> None:
+    def __init__(self, client: AzureOpenAIClient) -> None:
         self._client = client
 
     def extract(self, resume_text: str) -> UserProfile:

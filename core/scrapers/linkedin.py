@@ -107,7 +107,7 @@ class LinkedInScraper(BaseJobScraper):
         driver = self._driver
         url = f"{LINKEDIN_JOBS_PAGE}?keywords={quote_plus(keywords)}&location={quote_plus(location)}&f_TPR={LINKEDIN_F_TPR}"
         try:
-            driver.get(url)
+            self._load_selenium_page(url)
         except Exception as exc:
             # Page load may time out on slow networks; still try to parse.
             logger.debug("LinkedIn Selenium page load issue: %s", exc)
@@ -165,15 +165,19 @@ class LinkedInScraper(BaseJobScraper):
             age = days_since(posted_text)
 
             description = self._fetch_description(url) if url else ""
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url.split("?")[0] if url else "",
-                description=description or title,
-                location=location,
-                posted_days_ago=age,
-                raw_metadata={"posted_text": posted_text},
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url.split("?")[0] if url else "",
+                    description=description or title,
+                    location=location,
+                    posted_days_ago=age,
+                    raw_metadata={"posted_text": posted_text},
+                ),
+                source_text=safe_text(card),
+                card=card,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("LinkedIn card parse error: %s", exc)

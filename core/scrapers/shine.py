@@ -136,7 +136,7 @@ class ShineScraper(BaseJobScraper):
     def _search_selenium(self, keyword: str, location: str) -> List[JobPosting]:
         url = self._build_url(keyword, location)
         try:
-            self._driver.get(url)
+            self._load_selenium_page(url)
         except Exception as exc:
             logger.debug("Shine Selenium page load issue: %s", exc)
 
@@ -232,15 +232,19 @@ class ShineScraper(BaseJobScraper):
                 description = title
                 raw_metadata["desc_is_title_only"] = True
 
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url,
-                description=description,
-                location=location,
-                posted_days_ago=age,
-                raw_metadata=raw_metadata,
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url,
+                    description=description,
+                    location=location,
+                    posted_days_ago=age,
+                    raw_metadata=raw_metadata,
+                ),
+                source_text=safe_text(card),
+                card=card,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Shine card parse error: %s", exc)

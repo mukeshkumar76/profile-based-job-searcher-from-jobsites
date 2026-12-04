@@ -1,6 +1,6 @@
 """Semantic matching & scoring layer.
 
-Sends each verified job description alongside the candidate profile to the Groq
+Sends each verified job description alongside the candidate profile to Azure OpenAI
 LLM and collects a 0-100 score plus a one-sentence justification. Results are
 sorted descending by score. Failures degrade gracefully (score 0, neutral
 justification) so the UI never crashes.
@@ -9,16 +9,18 @@ justification) so the UI never crashes.
 from __future__ import annotations
 
 import logging
-import time
-from typing import Callable, List, Optional
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Callable, Dict, List, Optional
 
 from config import (
     HIGH_PROBABILITY_THRESHOLD,
+    MAX_CONCURRENT_MATCHES,
     MEDIUM_PROBABILITY_THRESHOLD,
     MIN_MATCH_SCORE,
     MATCH_WEIGHTS,
 )
-from core.llm_client import GroqClient, LLMError
+from core.llm_client import AzureOpenAIClient, LLMError
 from core.models import (
     DimensionScore,
     GapAnalysis,
@@ -29,22 +31,22 @@ from core.models import (
 
 logger = logging.getLogger(__name__)
 
-# Minimum interval (seconds) between successive Groq match-scoring calls.
-# The free tier has a low tokens-per-minute cap, so spacing calls out
-# dramatically reduces the chance of tripping the 429 rate limit.
-MATCH_SCORE_INTERVAL = 1.0
-
-
 class JobMatcher:
-    """Scores jobs against a profile using the Groq LLM.
+    """Scores jobs against a profile using Azure OpenAI.
 
     Uses a multi-dimensional, senior-hiring-manager-style evaluation that
     considers the candidate's projects, skill proficiency levels, seniority,
     domain expertise, and soft/leadership skills — not just keyword matches.
     """
 
-    def __init__(self, client: GroqClient) -> None:
+    def __init__(
+        self,
+        client: AzureOpenAIClient,
+        max_workers: int = MAX_CONCURRENT_MATCHES,
+    ) -> None:
         self._client = client
+        self._max_workers = max(1, max_workers)
+        self._failed_count_lock = threading.Lock()
         # Number of jobs whose scoring failed in the last ``match`` call, so the
         # UI can explain why jobs are missing instead of silently hiding them.
         self.failed_count = 0
@@ -56,15 +58,28 @@ class JobMatcher:
         progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> List[MatchResult]:
         profile_context = profile.to_prompt_context()
-        results: List[MatchResult] = []
         self.failed_count = 0
-        for idx, job in enumerate(jobs):
-            # Space out LLM calls to stay under the Groq free-tier rate limit.
-            if idx > 0:
-                time.sleep(MATCH_SCORE_INTERVAL)
-            results.append(self._score_one(profile_context, job))
-            if progress_cb is not None:
-                progress_cb(idx + 1, len(jobs))
+        if not jobs:
+            return []
+
+        results_by_index: Dict[int, MatchResult] = {}
+        worker_count = min(self._max_workers, len(jobs))
+        try:
+            with ThreadPoolExecutor(
+                max_workers=worker_count, thread_name_prefix="job-match"
+            ) as executor:
+                futures = {
+                    executor.submit(self._score_one, profile_context, job): index
+                    for index, job in enumerate(jobs)
+                }
+                for completed, future in enumerate(as_completed(futures), start=1):
+                    results_by_index[futures[future]] = future.result()
+                    if progress_cb is not None:
+                        progress_cb(completed, len(jobs))
+        finally:
+            self._client.close_worker_sessions()
+
+        results = [results_by_index[index] for index in range(len(jobs))]
         # Only keep jobs that meet the minimum match score. This excludes
         # 0-scoring fallbacks (e.g. LLM failures) and weak matches.
         results = [r for r in results if r.score_percent >= MIN_MATCH_SCORE]
@@ -166,7 +181,8 @@ class JobMatcher:
     # ------------------------------------------------------------------
     def _fallback_result(self, job: JobPosting, message: str) -> MatchResult:
         """Return a degraded result when the LLM call fails."""
-        self.failed_count += 1
+        with self._failed_count_lock:
+            self.failed_count += 1
         return MatchResult(
             job=job,
             score=0,

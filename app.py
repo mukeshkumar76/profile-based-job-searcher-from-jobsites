@@ -1,7 +1,7 @@
 """Profile-Based Job Searcher with an Anti-Ghost-Job Engine.
 
 A Streamlit application that:
-  1. Parses an uploaded resume into a rich, structured profile (Groq LLM) —
+  1. Parses an uploaded resume into a rich, structured profile (Azure OpenAI) —
      including projects, skill proficiency levels, domain expertise, and
      seniority level.
   2. Scrapes Naukri, LinkedIn, Hirist, Shine, Indeed, FoundIt and Glassdoor
@@ -9,7 +9,7 @@ A Streamlit application that:
   3. Filters out likely ghost jobs (age, evergreen, agency, ATS cross-check,
      recruiter context, requirement specificity, salary & next steps).
   4. Scores each verified job against the profile using a multi-dimensional,
-     senior-hiring-manager-style evaluation (Groq LLM, 0-100) that considers
+     senior-hiring-manager-style evaluation (Azure OpenAI, 0-100) that considers
      projects, skill depth, seniority, domain expertise, and soft/leadership
      skills — not just keyword matches.
   5. Produces a per-job gap analysis with actionable improvement suggestions
@@ -25,25 +25,34 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import time
 from collections import Counter
 from typing import List
 
 import streamlit as st
 
 from config import (
-    GROQ_API_KEY,
-    GROQ_DEFAULT_MODEL,
+    AZURE_OPENAI_API_KEY,
+    AZURE_OPENAI_DEPLOYMENT,
+    AZURE_OPENAI_ENDPOINT,
+    MAX_CONCURRENT_MATCHES,
+    MAX_CONCURRENT_SCRAPERS,
     SUPPORTED_PLATFORMS,
     AppConfig,
 )
 from core.ghost_job_filter import GhostJobFilter
-from core.llm_client import GroqClient, LLMError
+from core.llm_client import AzureOpenAIClient, LLMError
 from core.matcher import JobMatcher
-from core.models import JobPosting, MatchResult, UserProfile
+from core.models import JobPosting, MatchResult, ScrapeResult, UserProfile
 from core.profile_extractor import ProfileExtractor
+from core.scraper_runner import scrape_platforms
 from core.scrapers import SCRAPER_REGISTRY
 from utils.file_parser import FileParseError, extract_text_from_bytes
-from utils.job_search import apply_search_preferences, matches_csv
+from utils.job_search import (
+    apply_search_preferences,
+    filter_jobs_by_market_preferences,
+    matches_csv,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,12 +81,21 @@ st.caption("Scrape • Verify • Smart-Match — with an explicit anti-ghost-jo
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ Configuration")
-    groq_api_key_input = st.text_input(
-        "Groq API key",
+    azure_openai_api_key_input = st.text_input(
+        "Azure OpenAI API key",
+        value=AZURE_OPENAI_API_KEY,
         type="password",
-        help="Enter your key here, or set GROQ_API_KEY in the project's .env file.",
+        help="Enter your key here, or set AZURE_OPENAI_API_KEY in the project's .env file.",
     )
-    groq_model = st.text_input("Groq Model", value=GROQ_DEFAULT_MODEL)
+    azure_openai_endpoint = st.text_input(
+        "Azure OpenAI endpoint",
+        value=AZURE_OPENAI_ENDPOINT,
+        help="Azure resource endpoint; /openai/v1 is optional.",
+    )
+    azure_openai_deployment = st.text_input(
+        "Azure OpenAI deployment",
+        value=AZURE_OPENAI_DEPLOYMENT,
+    )
     platforms = st.multiselect(
         "Target Platforms",
         options=SUPPORTED_PLATFORMS,
@@ -108,15 +126,59 @@ with st.sidebar:
         placeholder="Bengaluru or Remote",
         help="Leave blank to use the location extracted from your resume.",
     )
+    minimum_salary_lpa = st.number_input(
+        "Minimum annual salary (INR LPA)",
+        min_value=0.0,
+        max_value=200.0,
+        value=0.0,
+        step=1.0,
+        help=(
+            "Set to 0 to disable. A reported bracket matches if its top end "
+            "reaches this value; unknown salary stays visible by default."
+        ),
+    )
+    minimum_company_rating = st.slider(
+        "Minimum company rating (out of 5)",
+        min_value=0.0,
+        max_value=5.0,
+        value=0.0,
+        step=0.1,
+        help="Set to 0 to disable. Ratings are shown only when provided by the job board.",
+    )
+    exclude_unknown_salary = st.checkbox(
+        "Exclude jobs without parsed salary",
+        value=False,
+    )
+    exclude_unknown_rating = st.checkbox(
+        "Exclude jobs without company rating",
+        value=False,
+    )
     max_jobs = st.slider(
-        "Max jobs per platform", min_value=5, max_value=40, value=15, step=5
+        "Max jobs per platform",
+        min_value=5,
+        max_value=40,
+        value=15,
+        step=5,
+        help="Lower values reduce scraping, ATS checks, and Azure scoring time.",
     )
     use_selenium = st.checkbox(
         "Use Selenium (for JS-rendered sites)", value=True, help="Requires Chrome."
     )
+    manual_challenges = st.checkbox(
+        "Pause for manual CAPTCHA/login verification",
+        value=True,
+        help=(
+            "Opens visible Chrome windows and waits when a job site requires "
+            "a human checkbox or login. Platforms are checked sequentially."
+        ),
+    )
     enable_ats = st.checkbox(
         "Enable corporate ATS cross-check", value=True,
-        help="Slower but dramatically improves ghost-job detection.",
+        help=(
+            "Checks each eligible listing against corporate careers pages. "
+            "This improves ghost-job detection but can add significant time; "
+            "uncheck it for the fastest run."
+        ),
     )
     headless = st.checkbox("Headless browser", value=True)
 
@@ -141,11 +203,14 @@ uploaded = st.file_uploader(
 
 def build_config() -> AppConfig:
     return AppConfig(
-        groq_api_key=groq_api_key_input.strip() or GROQ_API_KEY,
-        groq_model=groq_model,
+        azure_openai_api_key=azure_openai_api_key_input.strip() or AZURE_OPENAI_API_KEY,
+        azure_openai_endpoint=azure_openai_endpoint.strip() or AZURE_OPENAI_ENDPOINT,
+        azure_openai_deployment=azure_openai_deployment.strip() or AZURE_OPENAI_DEPLOYMENT,
         platforms=platforms,
         use_selenium=use_selenium,
-        headless=headless,
+        headless=False if manual_challenges and use_selenium else headless,
+        manual_challenge_wait=manual_challenges and use_selenium,
+        challenge_wait_seconds=300,
         max_jobs_per_platform=max_jobs,
         enable_ats_cross_check=enable_ats,
     )
@@ -200,6 +265,7 @@ def deduplicate_jobs(jobs: List[JobPosting]) -> List[JobPosting]:
     for job in jobs:
         key = _normalize_key(job)
         if key in seen:
+            seen[key].merge_missing_market_details(job)
             duplicates.append(f"{job.title} @ {job.company} ({job.platform})")
             continue
         seen[key] = job
@@ -282,6 +348,25 @@ def _confidence_emoji(conf: str) -> str:
     return {"High": "🟢", "Medium": "🟡", "Low": "🔴"}.get(conf, "⚪")
 
 
+def _salary_display(job: JobPosting) -> str:
+    if not job.salary_text:
+        return "Not disclosed"
+    if job.salary_min_lpa is None or job.salary_max_lpa is None:
+        return job.salary_text
+    bracket = (
+        f"{job.salary_min_lpa:g}–{job.salary_max_lpa:g} LPA"
+        if job.salary_min_lpa != job.salary_max_lpa
+        else f"{job.salary_min_lpa:g} LPA"
+    )
+    return f"{job.salary_text} ({bracket} annual)"
+
+
+def _rating_display(job: JobPosting) -> str:
+    if job.company_rating is None:
+        return "Not available"
+    return f"{job.company_rating:g}/5"
+
+
 def render_gap_analysis(result: MatchResult) -> None:
     """Render the per-job gap analysis and improvement suggestions."""
     gap = result.gap_analysis
@@ -325,6 +410,15 @@ def render_match_card(result: MatchResult) -> None:
         cols[2].markdown(
             f"[🔗 Open Job]({result.job.url})" if result.job.url else "🔗 No link"
         )
+        market_cols = st.columns(2)
+        market_cols[0].metric("Salary", _salary_display(result.job))
+        market_cols[1].metric("Company Rating", _rating_display(result.job))
+        if result.job.company_rating_source:
+            st.caption(
+                f"Company rating source: {result.job.company_rating_source}"
+            )
+        if result.job.salary_source:
+            st.caption(f"Salary source: {result.job.salary_source}")
 
         # Probability + confidence badges
         prob_emoji = _probability_emoji(result.selection_probability)
@@ -457,6 +551,8 @@ def render_results(results: List[MatchResult], ghost_jobs: List[JobPosting]) -> 
                 "Company": r.job.company,
                 "Platform": r.job.platform,
                 "Location": r.job.location,
+                "Salary": _salary_display(r.job),
+                "Company Rating": _rating_display(r.job),
                 "Match %": r.score_percent,
                 "Selection Probability": r.selection_probability,
                 "Profile Fit Summary": r.justification,
@@ -497,11 +593,17 @@ def render_results(results: List[MatchResult], ghost_jobs: List[JobPosting]) -> 
 # ---------------------------------------------------------------------------
 def run_pipeline() -> None:
     config = build_config()
-    if not config.groq_api_key:
+    if not config.azure_openai_api_key:
         st.error(
-            "A Groq API key is required. Enter it in the sidebar, or set "
-            "GROQ_API_KEY in the project's .env file."
+            "An Azure OpenAI API key is required. Enter it in the sidebar, or set "
+            "AZURE_OPENAI_API_KEY in the project's .env file."
         )
+        return
+    if not config.azure_openai_endpoint:
+        st.error("Set the Azure OpenAI endpoint in the sidebar or .env file.")
+        return
+    if not config.azure_openai_deployment:
+        st.error("Set the Azure OpenAI deployment name in the sidebar or .env file.")
         return
     if not config.platforms:
         st.error("Select at least one target platform.")
@@ -513,11 +615,17 @@ def run_pipeline() -> None:
 
     progress = st.progress(0.0, text="Starting pipeline…")
     status = st.empty()
+    stage_times: dict[str, float] = {}
 
     # --- 1. Profile extraction ---
-    status.info("📄 Parsing resume with Groq LLM (deep profile analysis)…")
+    status.info("📄 Parsing resume with Azure OpenAI (deep profile analysis)…")
+    stage_started = time.perf_counter()
     try:
-        client = GroqClient(config.groq_api_key, config.groq_model)
+        client = AzureOpenAIClient(
+            config.azure_openai_api_key,
+            config.azure_openai_endpoint,
+            config.azure_openai_deployment,
+        )
         profile = ProfileExtractor(client).extract(resume_text)
     except LLMError as exc:
         st.error(f"Profile extraction failed: {exc}")
@@ -526,6 +634,7 @@ def run_pipeline() -> None:
         logger.exception("Unexpected profile extraction error")
         st.error(f"Profile extraction failed unexpectedly: {exc}")
         return
+    stage_times["profile"] = time.perf_counter() - stage_started
     apply_search_preferences(
         profile, title_override, skills_override, location_override
     )
@@ -535,34 +644,53 @@ def run_pipeline() -> None:
 
     # --- 2. Scraping ---
     status.info("🔎 Scraping job boards…")
+    if config.manual_challenge_wait:
+        st.warning(
+            "Human verification enabled: complete any CAPTCHA checkbox or login "
+            "in the opened Chrome window. The application will continue after "
+            "the challenge disappears."
+        )
     all_jobs: List[JobPosting] = []
     scrape_errors: List[str] = []
     scrape_stats: List[dict] = []
     n_platforms = len(config.platforms)
-    for i, platform in enumerate(config.platforms):
-        scraper_cls = SCRAPER_REGISTRY.get(platform)
-        if not scraper_cls:
-            scrape_errors.append(f"No scraper registered for {platform}.")
-            continue
-        status.info(f"🔎 Scraping {platform}…")
-        try:
-            with scraper_cls(config) as scraper:
-                result = scraper.search(profile)
-                all_jobs.extend(result.jobs)
-                scrape_errors.extend(result.errors)
-                scrape_stats.append(
-                    {
-                        "Platform": platform,
-                        "Fetched jobs": len(result.jobs),
-                        "Scraper notes": len(result.errors),
-                    }
-                )
-        except Exception as exc:  # noqa: BLE001 - never crash the UI
-            scrape_errors.append(f"{platform} scraper crashed: {exc}")
-            scrape_stats.append(
-                {"Platform": platform, "Fetched jobs": 0, "Scraper notes": 1}
-            )
-        progress.progress(0.15 + 0.45 * ((i + 1) / n_platforms), text=f"Scraped {platform}.")
+    status.info(
+        f"🔎 Scraping {n_platforms} job board(s) concurrently "
+        f"(up to {MAX_CONCURRENT_SCRAPERS} at a time)…"
+    )
+
+    def on_scrape_progress(
+        completed: int, total: int, platform: str, result: ScrapeResult
+    ) -> None:
+        status.info(
+            f"🔎 Scraped {platform}: {len(result.jobs)} job(s) "
+            f"({completed}/{total} platforms complete)…"
+        )
+        progress.progress(
+            0.15 + 0.45 * (completed / max(total, 1)),
+            text=f"Scraped {completed}/{total} platforms.",
+        )
+
+    stage_started = time.perf_counter()
+    platform_results = scrape_platforms(
+        config.platforms,
+        SCRAPER_REGISTRY,
+        config,
+        profile,
+        1 if config.manual_challenge_wait else MAX_CONCURRENT_SCRAPERS,
+        progress_cb=on_scrape_progress,
+    )
+    stage_times["scraping"] = time.perf_counter() - stage_started
+    for result in platform_results:
+        all_jobs.extend(result.jobs)
+        scrape_errors.extend(result.errors)
+        scrape_stats.append(
+            {
+                "Platform": result.platform,
+                "Fetched jobs": len(result.jobs),
+                "Scraper notes": len(result.errors),
+            }
+        )
 
     with st.expander("📡 Platform fetch diagnostics", expanded=True):
         st.dataframe(scrape_stats, width="stretch", hide_index=True)
@@ -594,19 +722,41 @@ def run_pipeline() -> None:
 
     def on_filter_progress(processed: int, total: int) -> None:
         pct = 0.62 + 0.10 * ((processed or 0) / max(total, 1))
+        check_label = (
+            "ATS cross-check" if config.enable_ats_cross_check else "job filters"
+        )
         progress.progress(
             min(pct, 0.72),
-            text=f"🛡️ Checking job {processed}/{total} (ATS cross-check)…",
+            text=f"🛡️ Checking job {processed}/{total} ({check_label})…",
         )
 
     ghost_filter = GhostJobFilter(config)
+    stage_started = time.perf_counter()
     clean_jobs, ghost_jobs = ghost_filter.filter(all_jobs, progress_cb=on_filter_progress)
+    stage_times["Ghost filtering"] = time.perf_counter() - stage_started
+    before_market_filter = len(clean_jobs)
+    clean_jobs = filter_jobs_by_market_preferences(
+        clean_jobs,
+        minimum_salary_lpa=minimum_salary_lpa,
+        minimum_company_rating=minimum_company_rating,
+        exclude_unknown_salary=exclude_unknown_salary,
+        exclude_unknown_rating=exclude_unknown_rating,
+    )
+    market_filtered_count = before_market_filter - len(clean_jobs)
+    if market_filtered_count:
+        st.info(
+            f"Filtered out {market_filtered_count} verified job(s) using the "
+            "salary/rating preferences."
+        )
 
     progress.progress(0.72, text=f"✅ {len(clean_jobs)} verified, {len(ghost_jobs)} ghost.")
 
     # --- 4. Smart semantic matching ---
-    status.info("🧠 Smart-matching with Groq LLM (multi-dimensional analysis)…")
-    matcher = JobMatcher(client)
+    status.info(
+        "🧠 Smart-matching with Azure OpenAI "
+        f"(up to {MAX_CONCURRENT_MATCHES} jobs concurrently)…"
+    )
+    matcher = JobMatcher(client, max_workers=MAX_CONCURRENT_MATCHES)
 
     def on_match_progress(processed: int, total: int) -> None:
         progress.progress(
@@ -614,17 +764,23 @@ def run_pipeline() -> None:
             text=f"Scoring {processed}/{total}…",
         )
 
-    # match() paces Groq calls, drops jobs below MIN_MATCH_SCORE and sorts.
+    # match() scores concurrently, drops jobs below MIN_MATCH_SCORE, and sorts.
+    stage_started = time.perf_counter()
     results = matcher.match(profile, clean_jobs, progress_cb=on_match_progress)
+    stage_times["Azure scoring"] = time.perf_counter() - stage_started
     if matcher.failed_count:
         st.warning(
             f"{matcher.failed_count} of {len(clean_jobs)} job(s) could not be "
-            "scored (Groq error or rate limit) and are not shown. Check the "
+            "scored (Azure OpenAI error or rate limit) and are not shown. Check the "
             "server logs, or retry with fewer jobs per platform."
         )
 
     progress.progress(1.0, text="✅ Done.")
     status.success("Pipeline complete.")
+    st.caption(
+        "Stage times: "
+        + " · ".join(f"{name}: {seconds:.1f}s" for name, seconds in stage_times.items())
+    )
 
     # Persist the complete result set so pagination controls can rerun the app
     # without repeating scraping, filtering, or LLM scoring.

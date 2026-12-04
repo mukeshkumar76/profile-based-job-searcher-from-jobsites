@@ -5,11 +5,23 @@ from __future__ import annotations
 import abc
 import logging
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from config import AppConfig
 from core.models import JobPosting, ScrapeResult, UserProfile
-from utils.web_utils import build_session, create_selenium_driver
+from utils.job_details import (
+    extract_company_rating_from_card,
+    extract_company_rating_from_mapping,
+    extract_company_rating_from_text,
+    extract_salary,
+    extract_salary_from_mapping,
+)
+from utils.web_utils import (
+    build_session,
+    create_selenium_driver,
+    detect_access_challenge,
+    detect_login_wall,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +161,54 @@ class BaseJobScraper(abc.ABC):
         except Exception:  # pragma: no cover
             pass
 
+    def _load_selenium_page(self, url: str, settle_seconds: float = 3.0) -> str:
+        """Load a page, with an optional human-verification wait for visible browsers."""
+        import time
+
+        last_challenge = None
+        for attempt in range(2):
+            try:
+                self._driver.get(url)
+            except Exception as exc:
+                logger.debug("%s Selenium page load issue for %s: %s", self.platform_name, url, exc)
+            time.sleep(settle_seconds)
+            source = self._driver.page_source or ""
+            last_challenge = (
+                detect_access_challenge(source)
+                or detect_login_wall(source, self._driver.current_url)
+            )
+            if not last_challenge:
+                return source
+
+            if self.config.manual_challenge_wait and not self.config.headless:
+                logger.warning(
+                    "%s requires human verification. Complete the CAPTCHA checkbox "
+                    "or login in the Chrome window.",
+                    self.platform_name,
+                )
+                deadline = time.monotonic() + max(30, self.config.challenge_wait_seconds)
+                while time.monotonic() < deadline:
+                    time.sleep(2)
+                    source = self._driver.page_source or ""
+                    still_blocked = (
+                        detect_access_challenge(source)
+                        or detect_login_wall(source, self._driver.current_url)
+                    )
+                    if not still_blocked:
+                        logger.info("%s human verification completed.", self.platform_name)
+                        return source
+                raise RuntimeError(
+                    f"{self.platform_name}: human verification was not completed "
+                    f"within {self.config.challenge_wait_seconds} seconds"
+                )
+
+            if attempt == 0:
+                try:
+                    self._driver.refresh()
+                except Exception:
+                    pass
+        raise RuntimeError(last_challenge or "Site access challenge detected")
+
     def __enter__(self):
         return self
 
@@ -180,6 +240,39 @@ class BaseJobScraper(abc.ABC):
         if limit and len(jobs) > limit:
             return jobs[:limit]
         return jobs
+
+    def _enrich_market_details(
+        self,
+        job: JobPosting,
+        source_text: str = "",
+        card: Any = None,
+        structured_data: Any = None,
+    ) -> JobPosting:
+        """Attach salary/rating details found in the board's listing content."""
+        combined_text = "\n".join(
+            part for part in (source_text, job.description) if part
+        )
+        structured_salary = extract_salary_from_mapping(structured_data)
+        salary_text, min_lpa, max_lpa = (
+            structured_salary
+            if structured_salary is not None
+            else extract_salary(combined_text)
+        )
+        if salary_text:
+            job.salary_text = salary_text
+            job.salary_min_lpa = min_lpa
+            job.salary_max_lpa = max_lpa
+            job.salary_source = self.platform_name
+
+        rating = (
+            extract_company_rating_from_mapping(structured_data)
+            or extract_company_rating_from_card(card)
+            or extract_company_rating_from_text(source_text)
+        )
+        if rating is not None:
+            job.company_rating, job.company_rating_scale = rating
+            job.company_rating_source = self.platform_name
+        return job
 
     @staticmethod
     def _first_line(text: str, max_len: int = 600) -> str:

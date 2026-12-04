@@ -44,6 +44,50 @@ RETRY_BACKOFF = 2.0
 # Status codes that warrant a retry (transient / rate-limit).
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
+ACCESS_CHALLENGE_MARKERS = (
+    "captcha",
+    "access denied",
+    "forbidden",
+    "cloudflare",
+    "robot check",
+    "verify you are human",
+    "unusual traffic",
+    "security check",
+    "challenge-platform",
+    "please enable cookies",
+)
+
+
+def detect_login_wall(html: str = "", url: str = "") -> Optional[str]:
+    """Detect a real login form or login/auth URL, not ordinary login navigation."""
+    url_lower = (url or "").lower()
+    if any(token in url_lower for token in ("nlogin", "/login", "/auth", "signin", "sign-in")):
+        return "Login required: complete sign-in in the browser"
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    for form in soup.select("form"):
+        if form.select("input[type='password']"):
+            return "Login required: complete sign-in in the browser"
+    return None
+
+
+def detect_access_challenge(html: str = "", status_code: Optional[int] = None) -> Optional[str]:
+    """Return a clear access problem for an HTTP or browser response."""
+    if status_code == 403:
+        return "HTTP 403: access denied by the job site"
+    if status_code == 429:
+        return "HTTP 429: rate limited by the job site"
+
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    visible_text = (soup.get_text(" ", strip=True) or "").lower()
+    for marker in ACCESS_CHALLENGE_MARKERS:
+        if marker in visible_text:
+            return f"Access challenge detected: {marker}"
+    return None
+
 
 def random_user_agent() -> str:
     return random.choice(USER_AGENTS)
@@ -96,6 +140,9 @@ def fetch_html(
                 if response.status_code in RETRYABLE_STATUS and attempt < MAX_RETRIES:
                     time.sleep(RETRY_BACKOFF * (attempt + 1))
                     continue
+                challenge = detect_access_challenge(response.text, response.status_code)
+                if challenge:
+                    raise RuntimeError(challenge)
                 response.raise_for_status()
                 return response.text
             except (requests.ConnectionError, requests.Timeout) as exc:
@@ -158,6 +205,8 @@ def create_selenium_driver(headless: bool = True):
     options.add_argument("--disable-popup-blocking")
     options.add_argument("--ignore-certificate-errors")
     options.add_argument("--lang=en-US,en")
+    options.add_argument("--incognito")
+    options.add_argument("--disable-features=IsolateOrigins,site-per-process")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
     # Enable performance logging so scrapers can intercept XHR responses
@@ -296,6 +345,9 @@ def login_to_site(
         raise RuntimeError("Missing site credentials.")
 
     driver.get(login_url)
+    challenge = detect_access_challenge(driver.page_source or "")
+    if challenge:
+        raise RuntimeError(challenge)
     WebDriverWait(driver, timeout).until(
         EC.presence_of_element_located((By.CSS_SELECTOR, email_selector))
     )

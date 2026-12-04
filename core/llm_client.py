@@ -1,6 +1,6 @@
-"""Thin, robust wrapper around the Groq chat-completions API.
+"""Thin, robust wrapper around the Azure OpenAI chat-completions API.
 
-The wrapper enforces strict JSON-object responses (Groq's JSON mode) and
+The wrapper enforces strict JSON-object responses (JSON mode) and
 validates the returned payload against the expected schema for each call.
 All network errors are caught and re-raised as ``LLMError`` so the UI can
 surface a friendly message instead of crashing.
@@ -11,49 +11,91 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
 import requests
 
 from config import (
-    GROQ_API_URL,
-    GROQ_DEFAULT_MODEL,
-    GROQ_MAX_TOKENS_MATCH,
-    GROQ_MAX_TOKENS_PROFILE,
-    GROQ_REQUEST_TIMEOUT,
-    GROQ_TEMPERATURE,
+    AZURE_OPENAI_DEPLOYMENT,
+    AZURE_OPENAI_ENDPOINT,
+    LLM_MAX_TOKENS_MATCH,
+    LLM_MAX_TOKENS_PROFILE,
+    LLM_REQUEST_TIMEOUT,
     MATCH_WEIGHTS,
 )
 
 logger = logging.getLogger(__name__)
 
-# Retry / backoff for Groq rate-limit (HTTP 429) responses. The free tier has
-# a low tokens-per-minute cap, so a burst of match-scoring calls frequently
-# trips it. We retry with exponential backoff up to this many times.
-GROQ_MAX_RETRIES = 3
-GROQ_RETRY_BACKOFF = 2.0
+LLM_MAX_RETRIES = 3
+LLM_RETRY_BACKOFF = 2.0
 
 
 class LLMError(RuntimeError):
-    """Raised when the Groq API call fails or returns an invalid payload."""
+    """Raised when the LLM API call fails or returns an invalid payload."""
 
 
-class GroqClient:
-    """Object-oriented Groq API client with JSON-schema enforcement."""
+class AzureOpenAIClient:
+    """Azure OpenAI chat-completions client with JSON response enforcement."""
 
-    def __init__(self, api_key: str, model: str = GROQ_DEFAULT_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        endpoint: str = AZURE_OPENAI_ENDPOINT,
+        deployment: str = AZURE_OPENAI_DEPLOYMENT,
+    ) -> None:
         if not api_key:
-            raise LLMError("A Groq API key is required.")
+            raise LLMError("An Azure OpenAI API key is required.")
+        if not endpoint:
+            raise LLMError("An Azure OpenAI endpoint is required.")
+        if not deployment:
+            raise LLMError("An Azure OpenAI deployment name is required.")
+
         self._api_key = api_key
-        self._model = model
+        self._deployment = deployment
+        endpoint = endpoint.rstrip("/")
+        if endpoint.endswith("/openai/v1"):
+            self._api_url = f"{endpoint}/chat/completions"
+        elif endpoint.endswith("/openai"):
+            self._api_url = f"{endpoint}/v1/chat/completions"
+        else:
+            self._api_url = f"{endpoint}/openai/v1/chat/completions"
         self._session = requests.Session()
         self._session.headers.update(
             {
-                "Authorization": f"Bearer {api_key}",
+                "api-key": api_key,
                 "Content-Type": "application/json",
             }
         )
+        self._session_local = threading.local()
+        self._session_local.session = self._session
+        self._worker_sessions: List[requests.Session] = []
+        self._worker_sessions_lock = threading.Lock()
+
+    def _get_session(self) -> requests.Session:
+        """Return a requests session isolated to the current worker thread."""
+        session = getattr(self._session_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update(
+                {
+                    "api-key": self._api_key,
+                    "Content-Type": "application/json",
+                }
+            )
+            self._session_local.session = session
+            with self._worker_sessions_lock:
+                self._worker_sessions.append(session)
+        return session
+
+    def close_worker_sessions(self) -> None:
+        """Close sessions created for parallel requests after the worker pool ends."""
+        with self._worker_sessions_lock:
+            sessions = self._worker_sessions
+            self._worker_sessions = []
+        for session in sessions:
+            session.close()
 
     # ------------------------------------------------------------------
     # Low-level transport
@@ -67,9 +109,8 @@ class GroqClient:
     ) -> str:
         """Send a chat completion request and return the raw text content."""
         payload: Dict[str, Any] = {
-            "model": self._model,
-            "temperature": GROQ_TEMPERATURE,
-            "max_tokens": max_tokens,
+            "model": self._deployment,
+            "max_completion_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -79,29 +120,29 @@ class GroqClient:
             payload["response_format"] = {"type": "json_object"}
 
         last_exc: Optional[Exception] = None
-        for attempt in range(GROQ_MAX_RETRIES + 1):
+        for attempt in range(LLM_MAX_RETRIES + 1):
             try:
-                response = self._session.post(
-                    GROQ_API_URL, json=payload, timeout=GROQ_REQUEST_TIMEOUT
+                response = self._get_session().post(
+                    self._api_url, json=payload, timeout=LLM_REQUEST_TIMEOUT
                 )
             except requests.exceptions.RequestException as exc:
                 last_exc = exc
-                if attempt < GROQ_MAX_RETRIES:
-                    time.sleep(GROQ_RETRY_BACKOFF * (attempt + 1))
+                if attempt < LLM_MAX_RETRIES:
+                    time.sleep(LLM_RETRY_BACKOFF * (attempt + 1))
                     continue
-                raise LLMError(f"Network error contacting Groq: {exc}") from exc
+                raise LLMError(f"Network error contacting Azure OpenAI: {exc}") from exc
 
-            if response.status_code == 429 and attempt < GROQ_MAX_RETRIES:
+            if response.status_code == 429 and attempt < LLM_MAX_RETRIES:
                 # Rate limit — wait and retry with exponential backoff.
                 retry_after = response.headers.get("Retry-After")
                 try:
-                    delay = float(retry_after) if retry_after else GROQ_RETRY_BACKOFF * (attempt + 1)
+                    delay = float(retry_after) if retry_after else LLM_RETRY_BACKOFF * (attempt + 1)
                 except (TypeError, ValueError):
-                    delay = GROQ_RETRY_BACKOFF * (attempt + 1)
+                    delay = LLM_RETRY_BACKOFF * (attempt + 1)
                 logger.warning(
-                    "Groq rate limit (429) on attempt %d/%d; retrying in %.1fs",
+                    "Azure OpenAI rate limit (429) on attempt %d/%d; retrying in %.1fs",
                     attempt + 1,
-                    GROQ_MAX_RETRIES + 1,
+                    LLM_MAX_RETRIES + 1,
                     delay,
                 )
                 time.sleep(delay)
@@ -109,23 +150,26 @@ class GroqClient:
 
             if response.status_code != 200:
                 raise LLMError(
-                    f"Groq API returned HTTP {response.status_code}: {response.text[:300]}"
+                    f"Azure OpenAI API returned HTTP {response.status_code}: "
+                    f"{response.text[:300]}"
                 )
             break
         else:
             if last_exc is not None:
-                raise LLMError(f"Network error contacting Groq: {last_exc}") from last_exc
-            raise LLMError("Groq API request failed after retries")
+                raise LLMError(
+                    f"Network error contacting Azure OpenAI: {last_exc}"
+                ) from last_exc
+            raise LLMError("Azure OpenAI API request failed after retries")
 
         try:
             data = response.json()
         except ValueError as exc:
-            raise LLMError(f"Groq response was not valid JSON: {exc}") from exc
+            raise LLMError(f"Azure OpenAI response was not valid JSON: {exc}") from exc
 
         try:
             return data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise LLMError(f"Unexpected Groq response shape: {exc}") from exc
+            raise LLMError(f"Unexpected Azure OpenAI response shape: {exc}") from exc
 
     @staticmethod
     def _parse_json(content: str) -> Dict[str, Any]:
@@ -237,7 +281,7 @@ class GroqClient:
         )
         user_prompt = f"Resume text:\n```\n{resume_text[:12000]}\n```"
         content = self._chat(
-            system_prompt, user_prompt, GROQ_MAX_TOKENS_PROFILE, require_json=True
+            system_prompt, user_prompt, LLM_MAX_TOKENS_PROFILE, require_json=True
         )
         data = self._parse_json(content)
 
@@ -325,7 +369,7 @@ class GroqClient:
             f"JOB DESCRIPTION:\n{job_context}\n"
         )
         content = self._chat(
-            system_prompt, user_prompt, GROQ_MAX_TOKENS_MATCH, require_json=True
+            system_prompt, user_prompt, LLM_MAX_TOKENS_MATCH, require_json=True
         )
         data = self._parse_json(content)
         data["score"] = self._clamp_score(data.get("score"))
@@ -392,7 +436,7 @@ class GroqClient:
             f"JOB DESCRIPTION:\n{job_context}\n"
         )
         content = self._chat(
-            system_prompt, user_prompt, GROQ_MAX_TOKENS_MATCH, require_json=True
+            system_prompt, user_prompt, LLM_MAX_TOKENS_MATCH, require_json=True
         )
         data = self._parse_json(content)
 
@@ -435,3 +479,7 @@ class GroqClient:
         )
 
         return data
+
+
+# Backward-compatible import alias for existing scripts that use shared helpers.
+GroqClient = AzureOpenAIClient

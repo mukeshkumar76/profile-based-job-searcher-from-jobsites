@@ -130,6 +130,13 @@ class JobPosting:
     ats_verified: Optional[bool] = None  # None = not checked, True/False after ATS cross-check
     ats_note: str = ""
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
+    salary_text: str = ""
+    salary_min_lpa: Optional[float] = None
+    salary_max_lpa: Optional[float] = None
+    salary_source: str = ""
+    company_rating: Optional[float] = None
+    company_rating_scale: Optional[float] = None
+    company_rating_source: str = ""
 
     @property
     def age_days(self) -> Optional[int]:
@@ -143,13 +150,29 @@ class JobPosting:
 
     def to_prompt_context(self) -> str:
         """Compact text rendering of the job for LLM matching prompts."""
-        return (
+        lines = [
             f"Job Title: {self.title}\n"
             f"Company: {self.company}\n"
             f"Location: {self.location or 'N/A'}\n"
-            f"Platform: {self.platform}\n"
-            f"Description: {self.description[:2500]}"
-        )
+            f"Platform: {self.platform}"
+        ]
+        lines.append(f"Description: {self.description[:2500]}")
+        return "\n".join(lines)
+
+    def merge_missing_market_details(self, other: JobPosting) -> None:
+        """Fill absent salary/rating metadata from a duplicate board listing."""
+        if other.salary_text and (
+            not self.salary_text
+            or (self.salary_max_lpa is None and other.salary_max_lpa is not None)
+        ):
+            self.salary_text = other.salary_text
+            self.salary_min_lpa = other.salary_min_lpa
+            self.salary_max_lpa = other.salary_max_lpa
+            self.salary_source = other.salary_source
+        if self.company_rating is None and other.company_rating is not None:
+            self.company_rating = other.company_rating
+            self.company_rating_scale = other.company_rating_scale
+            self.company_rating_source = other.company_rating_source
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -251,6 +274,13 @@ class MatchResult:
             "is_ghost": self.is_ghost,
             "ghost_reasons": [r.reason for r in self.ghost_reasons],
             "location": self.job.location,
+            "salary_text": self.job.salary_text,
+            "salary_min_lpa": self.job.salary_min_lpa,
+            "salary_max_lpa": self.job.salary_max_lpa,
+            "salary_source": self.job.salary_source,
+            "company_rating": self.job.company_rating,
+            "company_rating_scale": self.job.company_rating_scale,
+            "company_rating_source": self.job.company_rating_source,
             "selection_probability": self.selection_probability,
             "confidence": self.confidence,
             "key_strengths": self.key_strengths,

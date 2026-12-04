@@ -20,17 +20,23 @@ except Exception:  # pragma: no cover - dotenv is optional at runtime
 
 
 # ---------------------------------------------------------------------------
-# Groq / LLM configuration
+# Azure OpenAI / LLM configuration
 # ---------------------------------------------------------------------------
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_DEFAULT_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
-GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_TIMEOUT", "60"))
-# Keep each completion below the free/on-demand 1,000 output-token quota. These
-# can be raised when the Groq organization has a higher OTPM limit.
-GROQ_MAX_TOKENS_PROFILE = int(os.getenv("GROQ_MAX_TOKENS_PROFILE", "900"))
-GROQ_MAX_TOKENS_MATCH = int(os.getenv("GROQ_MAX_TOKENS_MATCH", "700"))
-GROQ_TEMPERATURE = 0.2  # low temperature for deterministic structured output
+AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip().rstrip("/")
+AZURE_OPENAI_DEPLOYMENT = os.getenv(
+    "AZURE_OPENAI_DEPLOYMENT", "gpt-6.2-astra"
+).strip()
+LLM_REQUEST_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "60"))
+LLM_MAX_TOKENS_PROFILE = int(os.getenv("LLM_MAX_TOKENS_PROFILE", "900"))
+LLM_MAX_TOKENS_MATCH = int(os.getenv("LLM_MAX_TOKENS_MATCH", "700"))
+MAX_CONCURRENT_SCRAPERS = max(
+    1, int(os.getenv("MAX_CONCURRENT_SCRAPERS", "4"))
+)
+MAX_CONCURRENT_ATS = min(8, max(1, int(os.getenv("MAX_CONCURRENT_ATS", "4"))))
+MAX_CONCURRENT_MATCHES = min(
+    8, max(1, int(os.getenv("MAX_CONCURRENT_MATCHES", "4")))
+)
 
 
 NAUKRI_EMAIL = os.getenv("NAUKRI_EMAIL", "")
@@ -342,8 +348,9 @@ NEXT_STEPS_KEYWORDS: List[str] = [
 class AppConfig:
     """Runtime configuration container passed through the pipeline."""
 
-    groq_api_key: str = GROQ_API_KEY
-    groq_model: str = GROQ_DEFAULT_MODEL
+    azure_openai_api_key: str = AZURE_OPENAI_API_KEY
+    azure_openai_endpoint: str = AZURE_OPENAI_ENDPOINT
+    azure_openai_deployment: str = AZURE_OPENAI_DEPLOYMENT
     
     naukri_email: str = NAUKRI_EMAIL
     naukri_password: str = NAUKRI_PASSWORD
@@ -362,6 +369,8 @@ class AppConfig:
     platforms: List[str] = field(default_factory=list)
     use_selenium: bool = True
     headless: bool = True
+    manual_challenge_wait: bool = False
+    challenge_wait_seconds: int = 300
     max_jobs_per_platform: int = 15
     enable_ats_cross_check: bool = True
     # Ghost-filter tunables

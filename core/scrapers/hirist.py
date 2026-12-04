@@ -132,7 +132,7 @@ class HiristScraper(BaseJobScraper):
 
         for url in urls:
             try:
-                self._driver.get(url)
+                self._load_selenium_page(url)
             except Exception as exc:
                 logger.debug("Hirist Selenium page load issue for %s: %s", url, exc)
 
@@ -243,15 +243,19 @@ class HiristScraper(BaseJobScraper):
             if not description:
                 description = title
                 raw_metadata["desc_is_title_only"] = True
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url,
-                description=description,
-                location=location,
-                posted_days_ago=age,
-                raw_metadata=raw_metadata,
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url,
+                    description=description,
+                    location=location,
+                    posted_days_ago=age,
+                    raw_metadata=raw_metadata,
+                ),
+                source_text=json.dumps(item),
+                structured_data=item,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Hirist API item parse error: %s", exc)
@@ -361,15 +365,19 @@ class HiristScraper(BaseJobScraper):
                 description = title
                 raw_metadata["desc_is_title_only"] = True
 
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url,
-                description=description,
-                location=location,
-                posted_days_ago=age,
-                raw_metadata=raw_metadata,
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url,
+                    description=description,
+                    location=location,
+                    posted_days_ago=age,
+                    raw_metadata=raw_metadata,
+                ),
+                source_text=safe_text(card),
+                card=card,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Hirist HTML card parse error: %s", exc)

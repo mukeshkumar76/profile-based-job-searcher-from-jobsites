@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, List, Optional, Tuple
 
 from config import (
@@ -23,6 +25,7 @@ from config import (
     EVERGREEN_KEYWORDS,
     GHOST_CONTENT_MISSING_THRESHOLD,
     GHOST_UNKNOWN_DATE_DEFAULT_DAYS,
+    MAX_CONCURRENT_ATS,
     MIN_REQUIREMENT_BULLETS,
     NEXT_STEPS_KEYWORDS,
     RECRUITER_CONTEXT_KEYWORDS,
@@ -42,7 +45,10 @@ class GhostJobFilter:
 
     def __init__(self, config: AppConfig, ats_verifier: ATSVerifier | None = None) -> None:
         self.config = config
-        self._ats = ats_verifier or ATSVerifier()
+        self._provided_ats = ats_verifier
+        self._ats_local = threading.local()
+        self._ats_instances: List[ATSVerifier] = []
+        self._ats_instances_lock = threading.Lock()
 
     def filter(
         self,
@@ -52,15 +58,26 @@ class GhostJobFilter:
         """Return ``(clean_jobs, ghost_jobs)`` with flags populated.
 
         ``progress_cb(processed, total)`` is invoked after each job is evaluated
-        so the UI can show live progress (essential during the slow ATS
-        cross-check phase) instead of appearing frozen.
+        so the UI can show live progress during potentially slow network checks.
         """
         clean: List[JobPosting] = []
         ghost: List[JobPosting] = []
         total = len(jobs)
 
-        for idx, job in enumerate(jobs, start=1):
-            flags = self._evaluate(job)
+        if (
+            self.config.enable_ats_cross_check
+            and self._provided_ats is None
+            and total > 1
+        ):
+            evaluations = self._evaluate_concurrently(jobs, progress_cb)
+        else:
+            evaluations = []
+            for idx, job in enumerate(jobs, start=1):
+                evaluations.append(self._evaluate(job))
+                if progress_cb is not None:
+                    progress_cb(idx, total)
+
+        for job, flags in zip(jobs, evaluations):
             if flags:
                 job.raw_metadata["ghost_reasons"] = [f.reason for f in flags]
                 ghost.append(job)
@@ -80,13 +97,52 @@ class GhostJobFilter:
                     job.age_days,
                     job.ats_verified,
                 )
-            if progress_cb is not None:
-                progress_cb(idx, total)
 
         logger.info(
             "Ghost filter: %d clean, %d ghost (of %d)", len(clean), len(ghost), total
         )
         return clean, ghost
+
+    def _evaluate_concurrently(
+        self,
+        jobs: List[JobPosting],
+        progress_cb: Optional[Callable[[int, int], None]],
+    ) -> List[List[GhostFlag]]:
+        """Evaluate jobs concurrently while reporting progress on the caller thread."""
+        results: dict[int, List[GhostFlag]] = {}
+        worker_count = min(MAX_CONCURRENT_ATS, len(jobs))
+        try:
+            with ThreadPoolExecutor(
+                max_workers=worker_count, thread_name_prefix="ats-check"
+            ) as executor:
+                futures = {
+                    executor.submit(self._evaluate, job): index
+                    for index, job in enumerate(jobs)
+                }
+                for completed, future in enumerate(as_completed(futures), start=1):
+                    results[futures[future]] = future.result()
+                    if progress_cb is not None:
+                        progress_cb(completed, len(jobs))
+        finally:
+            with self._ats_instances_lock:
+                instances = self._ats_instances
+                self._ats_instances = []
+            for verifier in instances:
+                verifier.close()
+
+        return [results[index] for index in range(len(jobs))]
+
+    def _get_ats_verifier(self) -> ATSVerifier:
+        if self._provided_ats is not None:
+            return self._provided_ats
+
+        verifier = getattr(self._ats_local, "verifier", None)
+        if verifier is None:
+            verifier = ATSVerifier()
+            self._ats_local.verifier = verifier
+            with self._ats_instances_lock:
+                self._ats_instances.append(verifier)
+        return verifier
 
     # ------------------------------------------------------------------
     def _evaluate(self, job: JobPosting) -> List[GhostFlag]:
@@ -138,8 +194,8 @@ class GhostJobFilter:
             )
 
         # 4) ATS cross-check (only when enabled and no prior hard ghost signal).
-        if self.config.enable_ats_cross_check and job.ats_verified is None:
-            ats_result = self._ats.verify(job)
+        if self.config.enable_ats_cross_check and job.ats_verified is None and not flags:
+            ats_result = self._get_ats_verifier().verify(job)
             job.ats_verified = ats_result
             if ats_result is False:
                 flags.append(
@@ -228,7 +284,9 @@ class GhostJobFilter:
         if not description:
             return False
         lowered = description.lower()
-        has_salary = any(re.search(p, description, re.IGNORECASE) for p in SALARY_PATTERNS)
+        has_salary = bool(job.salary_text) or any(
+            re.search(p, description, re.IGNORECASE) for p in SALARY_PATTERNS
+        )
         has_next_steps = any(kw in lowered for kw in NEXT_STEPS_KEYWORDS)
         return has_salary and has_next_steps
 
