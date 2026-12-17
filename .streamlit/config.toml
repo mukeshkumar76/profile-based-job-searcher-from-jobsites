@@ -1,0 +1,15 @@
+[server]
+headless = true
+maxUploadSize = 5          # MB; resumes are small
+enableXsrfProtection = true
+enableCORS = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"  # never leak stack traces to customers
+
+[theme]
+primaryColor = "#4F46E5"

@@ -1,22 +1,27 @@
 """Semantic matching & scoring layer.
 
 Sends each verified job description alongside the candidate profile to the Groq
-LLM and collects a 0-100 score plus a one-sentence justification. Results are
-sorted descending by score. Failures degrade gracefully (score 0, neutral
+LLM and collects a 0-100 score plus a one-sentence justification. Jobs are
+scored with bounded parallelism (``MATCH_CONCURRENCY``) and rate-limited call
+starts; results are sorted descending by score. Failures degrade gracefully (score 0, neutral
 justification) so the UI never crashes.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, List, Optional
 
 from config import (
     HIGH_PROBABILITY_THRESHOLD,
+    MATCH_CONCURRENCY,
+    MATCH_SCORE_INTERVAL,
+    MATCH_WEIGHTS,
     MEDIUM_PROBABILITY_THRESHOLD,
     MIN_MATCH_SCORE,
-    MATCH_WEIGHTS,
 )
 from core.llm_client import GroqClient, LLMError
 from core.models import (
@@ -29,10 +34,30 @@ from core.models import (
 
 logger = logging.getLogger(__name__)
 
-# Minimum interval (seconds) between successive Groq match-scoring calls.
-# The free tier has a low tokens-per-minute cap, so spacing calls out
-# dramatically reduces the chance of tripping the 429 rate limit.
-MATCH_SCORE_INTERVAL = 1.0
+
+
+_COUNTER_LOCK = threading.Lock()
+
+
+class _StartRateLimiter:
+    """Spaces out call *starts* by ``interval`` seconds across threads.
+
+    Calls still overlap (that is the point of running them in parallel), but
+    they never burst, which keeps Groq's per-minute token limit from tripping.
+    """
+
+    def __init__(self, interval: float) -> None:
+        self._interval = interval
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next)
+            self._next = start + self._interval
+        if start > now:
+            time.sleep(start - now)
 
 
 class JobMatcher:
@@ -43,11 +68,13 @@ class JobMatcher:
     domain expertise, and soft/leadership skills — not just keyword matches.
     """
 
-    def __init__(self, client: GroqClient) -> None:
+    def __init__(self, client: GroqClient, concurrency: int = MATCH_CONCURRENCY) -> None:
         self._client = client
-        # Number of jobs whose scoring failed in the last ``match`` call, so the
-        # UI can explain why jobs are missing instead of silently hiding them.
+        self._concurrency = max(1, concurrency)
+        # Jobs whose scoring failed in the last ``match`` call (e.g. AI rate
+        # limit), so the UI can still list them instead of silently hiding them.
         self.failed_count = 0
+        self.failed_jobs: List[JobPosting] = []
 
     def match(
         self,
@@ -55,21 +82,40 @@ class JobMatcher:
         jobs: List[JobPosting],
         progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> List[MatchResult]:
+        """Score ``jobs`` in parallel; return those above ``MIN_MATCH_SCORE``, best first.
+
+        ``progress_cb`` is always invoked on the calling thread, so it may
+        safely update Streamlit elements.
+        """
         profile_context = profile.to_prompt_context()
         results: List[MatchResult] = []
         self.failed_count = 0
-        for idx, job in enumerate(jobs):
-            # Space out LLM calls to stay under the Groq free-tier rate limit.
-            if idx > 0:
-                time.sleep(MATCH_SCORE_INTERVAL)
-            results.append(self._score_one(profile_context, job))
-            if progress_cb is not None:
-                progress_cb(idx + 1, len(jobs))
+        self.failed_jobs = []
+        limiter = _StartRateLimiter(MATCH_SCORE_INTERVAL)
+
+        def task(job: JobPosting) -> MatchResult:
+            limiter.wait()
+            return self._score_one(profile_context, job)
+
+        with ThreadPoolExecutor(max_workers=self._concurrency) as pool:
+            futures = [pool.submit(task, job) for job in jobs]
+            for done, future in enumerate(as_completed(futures), start=1):
+                results.append(future.result())
+                if progress_cb is not None:
+                    progress_cb(done, len(jobs))
         # Only keep jobs that meet the minimum match score. This excludes
         # 0-scoring fallbacks (e.g. LLM failures) and weak matches.
         results = [r for r in results if r.score_percent >= MIN_MATCH_SCORE]
         results.sort(key=lambda r: r.score_percent, reverse=True)
         return results
+
+    def score(self, profile: UserProfile, job: JobPosting) -> MatchResult:
+        """Score a single job and return the result whatever the score.
+
+        Used for jobs the user brings themselves, where a low score is still
+        the answer they want.
+        """
+        return self._score_one(profile.to_prompt_context(), job)
 
     # ------------------------------------------------------------------
     def _score_one(self, profile_context: str, job: JobPosting) -> MatchResult:
@@ -166,7 +212,9 @@ class JobMatcher:
     # ------------------------------------------------------------------
     def _fallback_result(self, job: JobPosting, message: str) -> MatchResult:
         """Return a degraded result when the LLM call fails."""
-        self.failed_count += 1
+        with _COUNTER_LOCK:
+            self.failed_count += 1
+            self.failed_jobs.append(job)
         return MatchResult(
             job=job,
             score=0,

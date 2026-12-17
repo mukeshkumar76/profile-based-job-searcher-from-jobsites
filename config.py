@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from email.utils import formataddr
 from pathlib import Path
-from typing import List
+from typing import FrozenSet, List
 
 try:
     from dotenv import load_dotenv
@@ -29,8 +30,14 @@ GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_TIMEOUT", "60"))
 # Keep each completion below the free/on-demand 1,000 output-token quota. These
 # can be raised when the Groq organization has a higher OTPM limit.
 GROQ_MAX_TOKENS_PROFILE = int(os.getenv("GROQ_MAX_TOKENS_PROFILE", "900"))
-GROQ_MAX_TOKENS_MATCH = int(os.getenv("GROQ_MAX_TOKENS_MATCH", "700"))
+GROQ_MAX_TOKENS_MATCH = int(os.getenv("GROQ_MAX_TOKENS_MATCH", "550"))
 GROQ_TEMPERATURE = 0.2  # low temperature for deterministic structured output
+# Output-token budget per minute of the Groq organization (the free/on-demand
+# tier allows 1,000). 0 = learn it from Groq's first rate-limit response. All
+# calls share this budget, so parallel scoring paces itself instead of failing.
+GROQ_OUTPUT_TOKENS_PER_MINUTE = int(os.getenv("GROQ_OUTPUT_TOKENS_PER_MINUTE", "0"))
+# Longest a single AI call may wait for rate-limit headroom before giving up.
+GROQ_MAX_WAIT_SECONDS = float(os.getenv("GROQ_MAX_WAIT_SECONDS", "150"))
 
 
 NAUKRI_EMAIL = os.getenv("NAUKRI_EMAIL", "")
@@ -121,6 +128,9 @@ EVERGREEN_KEYWORDS: List[str] = [
     "rolling basis",
     "permanently posted",
     "requisition open",
+    # Pipeline-building adverts with no vacancy behind them.
+    "this is a future opportunity",
+    "[expression of interest]",
 ]
 
 # Heuristics that a listing comes from a staffing / recruitment agency rather
@@ -338,6 +348,108 @@ NEXT_STEPS_KEYWORDS: List[str] = [
 ]
 
 
+def _env_bool(name: str, default: str = "false") -> bool:
+    return os.getenv(name, default).strip().lower() in ("true", "1", "yes")
+
+
+# ---------------------------------------------------------------------------
+# Verified job sources (official, ToS-friendly APIs)
+# ---------------------------------------------------------------------------
+PROJECT_ROOT = Path(__file__).resolve().parent
+# Writable directory for the SQLite database (accounts, credits, tracker, cache).
+DATA_DIR = Path(os.getenv("DATA_DIR", str(PROJECT_ROOT / "var")))
+# Curated list of employers whose public ATS job boards are queried directly.
+EMPLOYER_BOARDS_FILE = Path(
+    os.getenv("EMPLOYER_BOARDS_FILE", str(PROJECT_ROOT / "data" / "employers.json"))
+)
+# Employer boards are cached because one fetch returns every open role.
+BOARD_CACHE_TTL_SECONDS = int(os.getenv("BOARD_CACHE_TTL_HOURS", "6")) * 3600
+SEARCH_CACHE_TTL_SECONDS = int(os.getenv("SEARCH_CACHE_TTL_MINUTES", "60")) * 60
+SOURCE_FETCH_WORKERS = int(os.getenv("SOURCE_FETCH_WORKERS", "8"))
+# Identify the app honestly to the public job APIs.
+SOURCE_USER_AGENT = os.getenv(
+    "SOURCE_USER_AGENT", "ProfileJobMatch/2.0 (+https://github.com/)"
+)
+
+# Adzuna aggregator API (free key at https://developer.adzuna.com).
+ADZUNA_APP_ID = os.getenv("ADZUNA_APP_ID", "").strip()
+ADZUNA_APP_KEY = os.getenv("ADZUNA_APP_KEY", "").strip()
+ADZUNA_COUNTRY = os.getenv("ADZUNA_COUNTRY", "in").strip().lower()
+
+# Himalayas remote-jobs API. Works without a key on a shared allowance; a free
+# key (https://himalayas.app/api) raises the limit to 60 requests/minute.
+HIMALAYAS_API_KEY = os.getenv("HIMALAYAS_API_KEY", "").strip()
+
+# Employer-direct jobs are proven live by the employer's own ATS, so a longer
+# age window applies before a requisition is considered stale.
+VERIFIED_MAX_JOB_AGE_DAYS = int(os.getenv("VERIFIED_MAX_JOB_AGE_DAYS", "60"))
+
+# Only the best locally pre-ranked jobs are sent to the LLM for deep scoring,
+# which bounds Groq cost and latency per search.
+MAX_LLM_SCORED_JOBS = int(os.getenv("MAX_LLM_SCORED_JOBS", "20"))
+# Parallel Groq scoring calls. 429s are retried with backoff, so raising this
+# is safe; it only helps while the Groq org's rate limit has headroom.
+MATCH_CONCURRENCY = max(1, int(os.getenv("MATCH_CONCURRENCY", "3")))
+# Minimum spacing (seconds) between the starts of successive scoring calls.
+MATCH_SCORE_INTERVAL = float(os.getenv("MATCH_SCORE_INTERVAL", "0.5"))
+GROQ_MAX_TOKENS_KIT = int(os.getenv("GROQ_MAX_TOKENS_KIT", "900"))
+
+# Browser-automation scrapers for Naukri, LinkedIn, Indeed, etc. These sites'
+# terms prohibit automated access, so they are off unless explicitly enabled
+# for private, permitted use. Never enable them on a commercial deployment.
+ENABLE_LEGACY_SCRAPERS = _env_bool("ENABLE_LEGACY_SCRAPERS")
+
+
+# ---------------------------------------------------------------------------
+# Accounts & billing
+# ---------------------------------------------------------------------------
+# Credits granted to every new account, and the cost of each paid action.
+FREE_SIGNUP_CREDITS = int(os.getenv("FREE_SIGNUP_CREDITS", "5"))
+SEARCH_CREDIT_COST = int(os.getenv("SEARCH_CREDIT_COST", "1"))
+KIT_CREDIT_COST = int(os.getenv("KIT_CREDIT_COST", "1"))
+# AI-scoring one job in the "New for you" list.
+SCORE_CREDIT_COST = int(os.getenv("SCORE_CREDIT_COST", "1"))
+RESUME_CREDIT_COST = int(os.getenv("RESUME_CREDIT_COST", "1"))
+# The name customers see.
+APP_NAME = os.getenv("APP_NAME", "").strip() or "RealRole"
+# Refuse to run without sign-in. Otherwise a hosted copy whose secrets.toml is
+# missing would give every visitor one shared, unlimited account. The Docker
+# image turns this on.
+REQUIRE_SIGN_IN = _env_bool("REQUIRE_SIGN_IN")
+# Your published policies, linked on the landing page and the Account tab.
+PRIVACY_URL = os.getenv("PRIVACY_URL", "").strip()
+TERMS_URL = os.getenv("TERMS_URL", "").strip()
+# Hosted checkout page (Stripe / Razorpay payment link) for buying credits.
+PAYMENT_LINK_URL = os.getenv("PAYMENT_LINK_URL", "").strip()
+SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "").strip()
+
+# ---------------------------------------------------------------------------
+# Email alerts for new matching openings (any SMTP account)
+# ---------------------------------------------------------------------------
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip()
+ALERT_FROM = os.getenv("ALERT_FROM", "").strip() or SMTP_USER
+if "@" not in ALERT_FROM and "@" in SMTP_USER:  # only a display name was given
+    ALERT_FROM = formataddr((ALERT_FROM, SMTP_USER))
+# Where links in alert emails point.
+APP_URL = os.getenv("APP_URL", "http://localhost:8501").strip().rstrip("/")
+# Alerts go out from this hour (0-23) in this time zone.
+ALERT_HOUR = int(os.getenv("ALERT_HOUR", "8"))
+ALERT_TIMEZONE = os.getenv("ALERT_TIMEZONE", "Asia/Kolkata").strip()
+# Accounts with unlimited credits (comma-separated emails).
+ADMIN_EMAILS = {
+    e.strip().lower() for e in os.getenv("ADMIN_EMAILS", "").split(",") if e.strip()
+}
+# Credit packs shown on the Account tab: (name, credits, display price).
+CREDIT_PACKS = [
+    ("Starter", 20, os.getenv("PRICE_STARTER", "₹499")),
+    ("Pro", 75, os.getenv("PRICE_PRO", "₹1,499")),
+    ("Career Sprint", 200, os.getenv("PRICE_SPRINT", "₹2,999")),
+]
+
+
 @dataclass
 class AppConfig:
     """Runtime configuration container passed through the pipeline."""
@@ -358,12 +470,19 @@ class AppConfig:
     glassdoor_password: str = GLASSDOOR_PASSWORD
 
     max_job_age_days: int = MAX_JOB_AGE_DAYS
-    
+    verified_max_job_age_days: int = VERIFIED_MAX_JOB_AGE_DAYS
+
     platforms: List[str] = field(default_factory=list)
-    use_selenium: bool = True
+    use_selenium: bool = False
     headless: bool = True
     max_jobs_per_platform: int = 15
-    enable_ats_cross_check: bool = True
+    # Cross-checks scraped listings against search-engine results; only
+    # meaningful for legacy scrapers (verified sources are already proven).
+    enable_ats_cross_check: bool = False
+    include_remote: bool = True
+    max_llm_scored_jobs: int = MAX_LLM_SCORED_JOBS
+    # ``JobPosting.key`` of jobs the user hid or already applied to.
+    excluded_job_keys: FrozenSet[str] = frozenset()
     # Ghost-filter tunables
     agency_filter_all_platforms: bool = AGENCY_FILTER_ALL_PLATFORMS
     ghost_content_missing_threshold: int = GHOST_CONTENT_MISSING_THRESHOLD
@@ -374,11 +493,13 @@ class AppConfig:
     request_delay: float = 1.0
 
 
-# Canonical platform list used to populate the Streamlit multi-select.
-SUPPORTED_PLATFORMS: List[str] = [
+# Verified sources, always available.
+VERIFIED_SOURCES: List[str] = ["Direct employers", "Remote jobs (Himalayas)", "Adzuna"]
+
+# Browser-automation scrapers, offered only when ENABLE_LEGACY_SCRAPERS is set.
+LEGACY_PLATFORMS: List[str] = [
     "Naukri",
     "LinkedIn",
-    "Hirist",
     "Shine",
     "Indeed",
     "FoundIt",

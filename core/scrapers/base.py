@@ -9,6 +9,7 @@ from typing import Callable, List, Optional
 
 from config import AppConfig
 from core.models import JobPosting, ScrapeResult, UserProfile
+from utils.job_search import build_search_keywords
 from utils.web_utils import build_session, create_selenium_driver
 
 logger = logging.getLogger(__name__)
@@ -40,54 +41,8 @@ class BaseJobScraper(abc.ABC):
     # Smart keyword generation
     # ------------------------------------------------------------------
     def _build_search_keywords(self, profile: UserProfile) -> List[str]:
-        """Generate a diverse set of search keywords from the profile.
-
-        Instead of a single keyword (the first title/skill), we build a small
-        ranked pool that covers the candidate's preferred titles, core skills,
-        seniority-adjusted titles, and title+skill combinations. This makes the
-        search dramatically smarter and more likely to surface relevant roles.
-        """
-        titles = [t for t in (profile.preferred_job_titles or []) if t]
-        skills = [s for s in (profile.core_skills or []) if s]
-        seniority = (profile.seniority_level or "").strip().lower()
-
-        keywords: List[str] = []
-
-        # 1. Preferred job titles (highest priority).
-        keywords.extend(titles)
-
-        # 2. Seniority-prefixed titles, e.g. "Senior Python Developer".
-        if seniority and seniority not in ("junior", "fresher", "entry"):
-            prefix = "senior" if seniority in ("senior", "lead", "architect", "manager") else seniority
-            for t in titles:
-                if not t.lower().startswith(prefix):
-                    keywords.append(f"{prefix} {t}")
-
-        # 3. Core skills (as standalone queries).
-        keywords.extend(skills)
-
-        # 4. Title + top-skill combos for precision (only if we have both).
-        if titles and skills:
-            top_skill = skills[0]
-            for t in titles[:2]:
-                combo = f"{t} {top_skill}"
-                if combo.lower() not in {k.lower() for k in keywords}:
-                    keywords.append(combo)
-
-        # Deduplicate case-insensitively, preserving order.
-        seen = set()
-        unique: List[str] = []
-        for kw in keywords:
-            key = kw.strip().lower()
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(kw.strip())
-
-        # Fallback so callers always get at least one keyword.
-        if not unique:
-            unique = ["software engineer"]
-
-        return unique[:MAX_SEARCH_KEYWORDS]
+        """Generate a diverse set of search keywords from the profile."""
+        return build_search_keywords(profile, MAX_SEARCH_KEYWORDS)
 
     def _multi_search(
         self,

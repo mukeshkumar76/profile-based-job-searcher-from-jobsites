@@ -7,3 +7,11 @@ __pycache__/
 *.py[cod]
 .streamlit/secrets.toml
 *.log
+var/
+# Throwaway experiments; use tools/debug_scraper.py instead
+/_debug*
+/_test*
+
+# Output of tools/build_share.py
+/build/
+/dist/

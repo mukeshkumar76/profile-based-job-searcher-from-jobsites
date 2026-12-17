@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import List
 
 logger = logging.getLogger(__name__)
 
@@ -46,15 +46,33 @@ def _extract_docx(data: bytes) -> str:
         ) from exc
 
     document = Document(io.BytesIO(data))
-    paragraphs = [p.text for p in document.paragraphs if p.text and p.text.strip()]
-    # Also pull text from tables, which resumes frequently use.
-    for table in document.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                cell_text = cell.text.strip()
-                if cell_text:
-                    paragraphs.append(cell_text)
-    return "\n".join(paragraphs).strip()
+    lines: List[str] = []
+
+    def read(container) -> None:
+        """Paragraphs and table cells in reading order (many resumes use tables)."""
+        for block in container.iter_inner_content():
+            if hasattr(block, "rows"):
+                seen = set()  # a merged cell is reported once per column it spans
+                for row in block.rows:
+                    for cell in row.cells:
+                        if cell._tc not in seen:
+                            seen.add(cell._tc)
+                            read(cell)
+            elif block.text.strip():
+                properties = block._p.pPr
+                is_bullet = (block.style.name or "").startswith("List") or (
+                    properties is not None and properties.numPr is not None
+                )
+                text = block.text.strip()
+                lines.append(f"\u2022 {text}" if is_bullet and text[0].isalnum() else text)
+
+    # Names and contact details are often in the page header.
+    if document.sections:
+        read(document.sections[0].header)
+    read(document)
+    # The blank line marks a paragraph's end, so it is never taken for a line
+    # that a PDF broke in two.
+    return "\n\n".join(lines).strip()
 
 
 def extract_text_from_bytes(data: bytes, filename: str) -> str:

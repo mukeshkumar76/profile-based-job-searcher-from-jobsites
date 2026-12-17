@@ -11,16 +11,21 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from collections import deque
+from typing import Any, Callable, Deque, Dict, List, Optional
 
 import requests
 
 from config import (
     GROQ_API_URL,
     GROQ_DEFAULT_MODEL,
+    GROQ_MAX_TOKENS_KIT,
     GROQ_MAX_TOKENS_MATCH,
     GROQ_MAX_TOKENS_PROFILE,
+    GROQ_MAX_WAIT_SECONDS,
+    GROQ_OUTPUT_TOKENS_PER_MINUTE,
     GROQ_REQUEST_TIMEOUT,
     GROQ_TEMPERATURE,
     MATCH_WEIGHTS,
@@ -28,15 +33,126 @@ from config import (
 
 logger = logging.getLogger(__name__)
 
-# Retry / backoff for Groq rate-limit (HTTP 429) responses. The free tier has
-# a low tokens-per-minute cap, so a burst of match-scoring calls frequently
-# trips it. We retry with exponential backoff up to this many times.
+# Retries for network errors and 5xx responses.
 GROQ_MAX_RETRIES = 3
 GROQ_RETRY_BACKOFF = 2.0
+# Rate-limit (429) retries. These are expected on the free tier and are paced
+# by the shared governor, so more attempts are allowed within the wait budget.
+GROQ_MAX_RATE_LIMIT_RETRIES = 8
+
+_RETRY_IN = re.compile(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)", re.I)
+_OTPM_LIMIT = re.compile(r"output tokens per minute[^:]*:\s*Limit (\d+)", re.I)
+
+
+# "[Your Name]" and similar blanks that models leave in letters.
+_PLACEHOLDER = re.compile(
+    r"\[(?:your|my|candidate|applicant|insert|name|full name|date|phone|email|address|contact)\b[^\]\n]*\]", re.I
+)
+
+
+def _without_placeholders(value: Any) -> str:
+    text = _PLACEHOLDER.sub("", str(value or ""))
+    return re.sub(r" +(?=[,.!])", "", text).strip()  # "Hi [Name]," leaves "Hi ,"
 
 
 class LLMError(RuntimeError):
     """Raised when the Groq API call fails or returns an invalid payload."""
+
+
+def parse_retry_delay(body: str, header: Optional[str]) -> Optional[float]:
+    """Seconds to wait after a 429, from ``Retry-After`` or Groq's message."""
+    try:
+        if header:
+            return float(header)
+    except ValueError:
+        pass
+    match = _RETRY_IN.search(body or "")
+    if not match:
+        return None
+    minutes, amount, unit = match.groups()
+    seconds = float(amount) / (1000 if unit.lower() == "ms" else 1)
+    return seconds + 60 * int(minutes or 0)
+
+
+class RateGovernor:
+    """Shares one Groq organization's output-token budget across threads.
+
+    Groq limits output tokens per minute (1,000 on the free tier) and counts a
+    request's expected output up front. Without coordination, parallel scoring
+    calls all fire, all get HTTP 429, and all retry in lock-step. The governor
+    keeps a sliding one-minute window of output tokens, holds each call until
+    its estimated output fits, and on a 429 pauses *every* caller until the
+    time Groq names. The limit is learned from Groq's 429 message when not
+    configured.
+    """
+
+    def __init__(
+        self,
+        tokens_per_minute: int = 0,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.tokens_per_minute = tokens_per_minute
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._window: Deque[List[float]] = deque()  # [timestamp, tokens]
+        self._cooldown_until = 0.0
+
+    def acquire(self, expected_tokens: int, deadline: float) -> List[float]:
+        """Block until a call expecting ``expected_tokens`` may start.
+
+        Returns a reservation to pass to ``settle``; raises ``LLMError`` if the
+        wait would pass ``deadline``.
+        """
+        while True:
+            with self._lock:
+                now = self._clock()
+                while self._window and self._window[0][0] <= now - 60:
+                    self._window.popleft()
+                wait = self._cooldown_until - now
+                limit = self.tokens_per_minute
+                if limit and self._window:
+                    used = sum(tokens for _, tokens in self._window)
+                    if used + min(expected_tokens, limit) > limit:
+                        wait = max(wait, self._window[0][0] + 60 - now)
+                if wait <= 0:
+                    reservation = [now, float(expected_tokens)]
+                    self._window.append(reservation)
+                    return reservation
+            if now + wait > deadline:
+                raise LLMError(
+                    "The AI service's rate limit is saturated; please try again in a minute."
+                )
+            self._sleep(min(wait, 5.0))
+
+    def settle(self, reservation: List[float], actual_tokens: Optional[int]) -> None:
+        """Replace a reservation's estimate with the tokens actually generated."""
+        if actual_tokens is not None:
+            with self._lock:
+                reservation[1] = float(actual_tokens)
+
+    def on_rate_limited(self, reservation: Optional[List[float]], delay: float, body: str) -> None:
+        with self._lock:
+            self._cooldown_until = max(self._cooldown_until, self._clock() + delay)
+            if reservation is not None:
+                reservation[1] = 0.0  # the rejected call generated nothing
+            match = _OTPM_LIMIT.search(body or "")
+            if match and not self.tokens_per_minute:
+                self.tokens_per_minute = int(match.group(1))
+                logger.info("Learned Groq output-token limit: %d/min", self.tokens_per_minute)
+
+
+_GOVERNORS: Dict[str, RateGovernor] = {}
+_GOVERNORS_LOCK = threading.Lock()
+
+
+def governor_for(api_key: str) -> RateGovernor:
+    """One governor per Groq API key (i.e. per organization budget)."""
+    with _GOVERNORS_LOCK:
+        if api_key not in _GOVERNORS:
+            _GOVERNORS[api_key] = RateGovernor(GROQ_OUTPUT_TOKENS_PER_MINUTE)
+        return _GOVERNORS[api_key]
 
 
 class GroqClient:
@@ -47,6 +163,9 @@ class GroqClient:
             raise LLMError("A Groq API key is required.")
         self._api_key = api_key
         self._model = model
+        self._governor = governor_for(api_key)
+        # Running estimate of output tokens per call, used for pacing.
+        self._expected_tokens: Dict[int, float] = {}
         self._session = requests.Session()
         self._session.headers.update(
             {
@@ -78,49 +197,64 @@ class GroqClient:
         if require_json:
             payload["response_format"] = {"type": "json_object"}
 
-        last_exc: Optional[Exception] = None
-        for attempt in range(GROQ_MAX_RETRIES + 1):
+        deadline = time.monotonic() + GROQ_MAX_WAIT_SECONDS
+        expected = int(self._expected_tokens.get(max_tokens, max_tokens * 0.8))
+        network_failures = 0
+        rate_limited = 0
+        while True:
+            reservation = self._governor.acquire(expected, deadline)
             try:
                 response = self._session.post(
                     GROQ_API_URL, json=payload, timeout=GROQ_REQUEST_TIMEOUT
                 )
             except requests.exceptions.RequestException as exc:
-                last_exc = exc
-                if attempt < GROQ_MAX_RETRIES:
-                    time.sleep(GROQ_RETRY_BACKOFF * (attempt + 1))
+                self._governor.settle(reservation, 0)
+                network_failures += 1
+                if network_failures <= GROQ_MAX_RETRIES:
+                    time.sleep(GROQ_RETRY_BACKOFF * network_failures)
                     continue
-                raise LLMError(f"Network error contacting Groq: {exc}") from exc
-
-            if response.status_code == 429 and attempt < GROQ_MAX_RETRIES:
-                # Rate limit — wait and retry with exponential backoff.
-                retry_after = response.headers.get("Retry-After")
-                try:
-                    delay = float(retry_after) if retry_after else GROQ_RETRY_BACKOFF * (attempt + 1)
-                except (TypeError, ValueError):
-                    delay = GROQ_RETRY_BACKOFF * (attempt + 1)
-                logger.warning(
-                    "Groq rate limit (429) on attempt %d/%d; retrying in %.1fs",
-                    attempt + 1,
-                    GROQ_MAX_RETRIES + 1,
-                    delay,
-                )
-                time.sleep(delay)
-                continue
-
-            if response.status_code != 200:
+                logger.error("Network error contacting Groq: %s", exc)
                 raise LLMError(
-                    f"Groq API returned HTTP {response.status_code}: {response.text[:300]}"
+                    "The AI service can't be reached right now; please try again in a minute."
+                ) from exc
+
+            if response.status_code == 429:
+                rate_limited += 1
+                delay = parse_retry_delay(response.text, response.headers.get("Retry-After"))
+                delay = delay if delay is not None else GROQ_RETRY_BACKOFF * rate_limited
+                self._governor.on_rate_limited(reservation, delay + 0.25, response.text)
+                if rate_limited <= GROQ_MAX_RATE_LIMIT_RETRIES and time.monotonic() + delay < deadline:
+                    logger.info("Groq rate limit (429); all calls paused %.1fs", delay)
+                    continue
+                raise LLMError(
+                    "The AI service's rate limit was reached; please try again in a minute."
+                )
+            if response.status_code >= 500 and network_failures < GROQ_MAX_RETRIES:
+                self._governor.settle(reservation, 0)
+                network_failures += 1
+                time.sleep(GROQ_RETRY_BACKOFF * network_failures)
+                continue
+            if response.status_code != 200:
+                self._governor.settle(reservation, 0)
+                # The body may hold organization details or a customer's data.
+                logger.error("Groq API returned HTTP %d: %s", response.status_code, response.text[:300])
+                if response.status_code in (401, 403):
+                    raise LLMError("The AI service rejected the API key.")
+                raise LLMError(
+                    f"The AI service could not handle this request (HTTP {response.status_code}); please try again."
                 )
             break
-        else:
-            if last_exc is not None:
-                raise LLMError(f"Network error contacting Groq: {last_exc}") from last_exc
-            raise LLMError("Groq API request failed after retries")
 
         try:
             data = response.json()
         except ValueError as exc:
             raise LLMError(f"Groq response was not valid JSON: {exc}") from exc
+
+        used = ((data or {}).get("usage") or {}).get("completion_tokens")
+        self._governor.settle(reservation, used)
+        if used:
+            previous = self._expected_tokens.get(max_tokens, used)
+            self._expected_tokens[max_tokens] = 0.7 * previous + 0.3 * used
 
         try:
             return data["choices"][0]["message"]["content"]
@@ -142,7 +276,8 @@ class GroqClient:
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise LLMError(f"LLM did not return valid JSON: {exc}\nRaw: {content[:300]}")
+            logger.error("LLM did not return valid JSON (%d characters): %s", len(content), exc)
+            raise LLMError("The AI service returned an incomplete answer; please try again.") from exc
         if not isinstance(parsed, dict):
             raise LLMError("LLM JSON was not a JSON object.")
         return parsed
@@ -151,8 +286,8 @@ class GroqClient:
     def _clamp_score(value: Any, default: int = 0) -> int:
         """Coerce a value to an int clamped to [0, 100]."""
         try:
-            score = int(value)
-        except (TypeError, ValueError):
+            score = int(float(value))
+        except (TypeError, ValueError, OverflowError):
             return default
         return max(0, min(100, score))
 
@@ -376,9 +511,10 @@ class GroqClient:
             "}\n"
             "Rules:\n"
             "- Each dimension score must be an integer 0-100.\n"
-            "- key_strengths: exactly 3 concise strengths.\n"
-            "- Keep every detail to one short sentence, the verdict to one sentence, and "
-            "return no more than 2 items in each gap list.\n"
+            "- key_strengths: exactly 3, each under 12 words.\n"
+            "- Each dimension detail: one sentence under 15 words. Verdict: one sentence "
+            "under 35 words. Every gap item and suggestion: under 15 words, at most 2 "
+            "items per list.\n"
             "- gap_analysis: only include gaps that genuinely exist; empty lists are fine.\n"
             "- improvement_suggestions: be SPECIFIC and ACTIONABLE (e.g. 'Build a project using "
             "Kafka to demonstrate event-streaming experience', 'Pursue AWS Solutions Architect "
@@ -435,3 +571,101 @@ class GroqClient:
         )
 
         return data
+
+    def generate_application_kit(
+        self, profile_context: str, job_context: str
+    ) -> Dict[str, Any]:
+        """Draft a tailored application kit for one job.
+
+        Returns ``cover_letter``, ``resume_bullets``, ``interview_questions``
+        (each with a suggested answer angle) and a short ``outreach_message``.
+        Content is grounded strictly in the candidate's profile.
+        """
+        system_prompt = (
+            "You are an expert career coach and technical recruiter. Write a "
+            "tailored application kit for the candidate and job below.\n"
+            "Ground every claim in the CANDIDATE PROFILE; never invent employers, "
+            "metrics, degrees or skills the candidate does not have.\n\n"
+            "Respond ONLY with a JSON object, no prose, using exactly this schema:\n"
+            "{\n"
+            '  "cover_letter": "150-200 word cover letter, plain text, no placeholders",\n'
+            '  "resume_bullets": ["achievement-style bullet rewritten for this job"],\n'
+            '  "interview_questions": [{"question": "likely question", "answer_tip": "how to answer using the candidate\'s experience"}],\n'
+            '  "outreach_message": "under 60 words, LinkedIn message to the hiring manager"\n'
+            "}\n"
+            "Rules:\n"
+            "- Exactly 4 resume_bullets, each one sentence starting with a strong verb.\n"
+            "- Exactly 4 interview_questions specific to this role.\n"
+            "- outreach_message is required and must not be empty.\n"
+            "- End the cover letter with 'Sincerely,' and no name. Never use bracketed "
+            "placeholders such as [Your Name].\n"
+            "- Do not include any text outside the JSON object."
+        )
+        user_prompt = (
+            f"CANDIDATE PROFILE:\n{profile_context}\n\n"
+            f"JOB DESCRIPTION:\n{job_context}\n"
+        )
+        content = self._chat(
+            system_prompt, user_prompt, GROQ_MAX_TOKENS_KIT, require_json=True
+        )
+        data = self._parse_json(content)
+        questions = []
+        for item in data.get("interview_questions", []) or []:
+            if isinstance(item, dict) and str(item.get("question", "")).strip():
+                questions.append(
+                    {
+                        "question": str(item["question"]).strip(),
+                        "answer_tip": str(item.get("answer_tip", "") or "").strip(),
+                    }
+                )
+            elif isinstance(item, str) and item.strip():
+                questions.append({"question": item.strip(), "answer_tip": ""})
+        kit = {
+            "cover_letter": _without_placeholders(data.get("cover_letter")),
+            "resume_bullets": self._str_list(data.get("resume_bullets"))[:6],
+            "interview_questions": questions[:6],
+            "outreach_message": _without_placeholders(data.get("outreach_message")),
+        }
+        if not kit["cover_letter"] and not kit["resume_bullets"]:
+            raise LLMError("The model returned an empty application kit.")
+        return kit
+
+    def tailor_resume(
+        self, bullets: str, summary: str, skills: str, job_context: str
+    ) -> Dict[str, Any]:
+        """Propose job-specific wording for a resume, by bullet number.
+
+        The answer is only a proposal: ``resume_builder.review_proposals``
+        checks every item against the resume before the user sees it.
+        """
+        system_prompt = (
+            "You are an expert resume writer. Tailor the candidate's resume to the job "
+            "below by improving wording only.\n"
+            "Never add a skill, tool, employer, figure or result that is not in the "
+            "resume. Keep every number exactly as written. Never add a purpose, benefit or "
+            "method the bullet does not state: do not append phrases such as 'ensuring high "
+            "availability' or 'with robust authentication'.\n\n"
+            "Respond ONLY with a JSON object, no prose, using exactly this schema:\n"
+            "{\n"
+            '  "summary": "2-3 sentence professional summary aimed at this job",\n'
+            '  "skills": ["skills from the resume that this job needs, most important first"],\n'
+            '  "rewrites": [{"n": 3, "text": "bullet 3 reworded for this job"}],\n'
+            '  "missing_keywords": ["skill the job asks for that the resume does not mention"]\n'
+            "}\n"
+            "Rules:\n"
+            "- rewrites: only the 5 or 6 bullets most relevant to this job, each one sentence "
+            "under 35 words starting with a strong verb. Use the job's own terms where the "
+            "resume shows the same thing. Skip bullets that are already good.\n"
+            "- skills: at most 12. missing_keywords: at most 8 concrete skills or tools.\n"
+            "- Write the summary without 'I'. Do not name the hiring company.\n"
+            "- Do not include any text outside the JSON object."
+        )
+        user_prompt = (
+            f"RESUME SUMMARY:\n{summary[:1200] or 'None'}\n\n"
+            f"RESUME SKILLS:\n{skills[:1500] or 'None'}\n\n"
+            f"RESUME BULLETS:\n{bullets[:9000] or 'None'}\n\n"
+            f"JOB DESCRIPTION:\n{job_context}\n"
+        )
+        return self._parse_json(
+            self._chat(system_prompt, user_prompt, GROQ_MAX_TOKENS_KIT, require_json=True)
+        )

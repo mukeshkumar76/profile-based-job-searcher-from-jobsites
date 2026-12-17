@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+var/
+**/__pycache__
+*.pyc
+_debug*
+_test*
+tools/
+tests/
+
+build/
+dist/

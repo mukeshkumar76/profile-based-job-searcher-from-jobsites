@@ -6,8 +6,8 @@ representation predictable and JSON-serialisable for the Streamlit UI layer.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
-from datetime import datetime, date
+from dataclasses import dataclass, field, fields, asdict
+from datetime import date, datetime, timezone
 from typing import List, Optional, Dict, Any
 
 
@@ -71,6 +71,9 @@ class UserProfile:
     leadership_experience: str = ""
     certifications: List[str] = field(default_factory=list)
     education: str = ""
+    # --- What the candidate needs (entered by the user, never extracted) ---
+    min_salary_lpa: float = 0.0  # rupees, lakh per year; 0 = no minimum
+    notice_period_days: Optional[int] = None  # None = not stated
 
     def to_prompt_context(self) -> str:
         """Compact text rendering of the profile for LLM prompts."""
@@ -102,16 +105,41 @@ class UserProfile:
             lines.append("Certifications: " + ", ".join(self.certifications))
         if self.education:
             lines.append(f"Education: {self.education}")
+        if self.notice_period_days is not None:
+            notice = f"{self.notice_period_days} days" if self.notice_period_days else "can join immediately"
+            lines.append(f"Notice Period: {notice}")
         return "\n".join(lines)
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         return data
 
+    def to_saved_dict(self) -> Dict[str, Any]:
+        """The profile without the resume text, for users who opt in to saving it."""
+        data = asdict(self)
+        del data["raw_text"]
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "UserProfile":
+        """Rebuild a saved profile, ignoring fields this version does not know."""
+        known = {f.name for f in fields(cls)}
+        values = {k: v for k, v in data.items() if k in known}
+        values["projects"] = [Project(**p) for p in data.get("projects") or []]
+        values["skill_proficiencies"] = [
+            SkillProficiency(**s) for s in data.get("skill_proficiencies") or []
+        ]
+        return cls(**values)
+
 
 # ---------------------------------------------------------------------------
 # Job models
 # ---------------------------------------------------------------------------
+def job_key(url: str, title: str = "", company: str = "") -> str:
+    """Stable identity of a job: its link, or title and company without one."""
+    return url.rstrip("/").lower() if url else f"{title}|{company}".lower()
+
+
 @dataclass
 class JobPosting:
     """A normalised job listing returned by any platform scraper."""
@@ -129,7 +157,17 @@ class JobPosting:
     evergreen_flag: bool = False
     ats_verified: Optional[bool] = None  # None = not checked, True/False after ATS cross-check
     ats_note: str = ""
+    salary: str = ""
+    is_remote: bool = False
+    # "employer" (direct ATS feed), "aggregator" (job API), "manual" (pasted
+    # in by the user) or "scraped".
+    source_type: str = "scraped"
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def key(self) -> str:
+        """Stable identity used by the tracker and per-job UI state."""
+        return job_key(self.url, self.title, self.company)
 
     @property
     def age_days(self) -> Optional[int]:
@@ -137,7 +175,7 @@ class JobPosting:
         if self.posted_days_ago is not None:
             return self.posted_days_ago
         if self.posted_date:
-            delta = (datetime.utcnow().date() - self.posted_date).days
+            delta = (datetime.now(timezone.utc).date() - self.posted_date).days
             return max(delta, 0)
         return None
 
@@ -146,8 +184,9 @@ class JobPosting:
         return (
             f"Job Title: {self.title}\n"
             f"Company: {self.company}\n"
-            f"Location: {self.location or 'N/A'}\n"
+            f"Location: {self.location or 'N/A'}{' (remote)' if self.is_remote else ''}\n"
             f"Platform: {self.platform}\n"
+            f"Salary: {self.salary or 'Not stated'}\n"
             f"Description: {self.description[:2500]}"
         )
 

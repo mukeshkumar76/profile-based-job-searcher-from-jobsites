@@ -160,11 +160,6 @@ def create_selenium_driver(headless: bool = True):
     options.add_argument("--lang=en-US,en")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
-    # Enable performance logging so scrapers can intercept XHR responses
-    # (e.g. Hirist's gladiator.hirist.tech API).
-    options.set_capability(
-        "goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"}
-    )
     # Reduce bot detection via a realistic profile.
     prefs = {
         "credentials_enable_service": False,

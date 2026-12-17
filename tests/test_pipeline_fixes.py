@@ -62,7 +62,7 @@ class MatcherTests(unittest.TestCase):
             {"dimensions": dims},
             LLMError("rate limited"),
         ]
-        matcher = JobMatcher(client)
+        matcher = JobMatcher(client, concurrency=1)
         progress = []
         jobs = [JobPosting(title="A"), JobPosting(title="B")]
 
@@ -74,6 +74,26 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual([r.job.title for r in results], ["A"])
         self.assertEqual(matcher.failed_count, 1)
         self.assertEqual(progress, [(1, 2), (2, 2)])
+
+    def test_parallel_scoring_keeps_every_result(self) -> None:
+        def score(_profile, job_context):
+            value = 90 if "Good" in job_context else 10
+            return {"dimensions": {"technical_skills": {"score": value},
+                                   "project_relevance": {"score": value},
+                                   "experience_seniority": {"score": value},
+                                   "domain_expertise": {"score": value},
+                                   "soft_leadership": {"score": value}}}
+
+        client = mock.Mock()
+        client.smart_score_match.side_effect = score
+        jobs = [JobPosting(title=f"Good {i}") for i in range(6)] + [JobPosting(title="Weak")]
+        matcher = JobMatcher(client, concurrency=4)
+        with mock.patch("core.matcher.MATCH_SCORE_INTERVAL", 0):
+            results = matcher.match(UserProfile(), jobs)
+        self.assertEqual(len(results), 6)
+        self.assertEqual(client.smart_score_match.call_count, 7)
+        # A single pasted job is scored even when it is a weak match.
+        self.assertEqual(matcher.score(UserProfile(), JobPosting(title="Weak")).score, 10)
 
 
 if __name__ == "__main__":

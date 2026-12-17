@@ -88,6 +88,10 @@ class GhostJobFilter:
         )
         return clean, ghost
 
+    def evaluate(self, job: JobPosting) -> List[GhostFlag]:
+        """Return the ghost-job warning signs for a single job (empty if none)."""
+        return self._evaluate(job)
+
     # ------------------------------------------------------------------
     def _evaluate(self, job: JobPosting) -> List[GhostFlag]:
         flags: List[GhostFlag] = []
@@ -112,12 +116,20 @@ class GhostJobFilter:
                 job.title,
                 age,
             )
+        # A job live on the employer's own ATS is a real open requisition, so
+        # only a much older one is treated as stale.
+        employer_verified = job.source_type == "employer" and job.ats_verified is True
+        max_age = (
+            self.config.verified_max_job_age_days
+            if employer_verified
+            else self.config.max_job_age_days
+        )
         # Strictly greater-than: matches the "Older than N days" label and lets
         # unknown-date jobs (assumed to be exactly the default age) through.
-        if age > self.config.max_job_age_days:
+        if age > max_age:
             flags.append(
                 GhostFlag(
-                    reason=f"Older than {self.config.max_job_age_days} days",
+                    reason=f"Older than {max_age} days",
                     detail=f"Posted ~{age} days ago.",
                 )
             )
@@ -163,7 +175,12 @@ class GhostJobFilter:
         # of a ghost flag.
         # (The age / evergreen / agency / ATS rules above remain the hard,
         # independently-sufficient ghost signals.)
-        if self._has_substantive_description(job):
+        # Skipped for employer-verified jobs (hard proof beats heuristics) and
+        # for API snippets, which are truncated by design.
+        judge_content = not employer_verified and not job.raw_metadata.get(
+            "description_is_snippet"
+        )
+        if judge_content and self._has_substantive_description(job):
             missing_content = 0
             if not self._has_recruiter_context(job):
                 missing_content += 1
@@ -202,7 +219,7 @@ class GhostJobFilter:
 
     @staticmethod
     def _is_evergreen(job: JobPosting) -> bool:
-        haystack = f"{job.description} {job.raw_metadata.get('posted_text', '')}".lower()
+        haystack = f"{job.title} {job.description} {job.raw_metadata.get('posted_text', '')}".lower()
         return any(kw in haystack for kw in EVERGREEN_KEYWORDS)
 
     @staticmethod
@@ -228,7 +245,9 @@ class GhostJobFilter:
         if not description:
             return False
         lowered = description.lower()
-        has_salary = any(re.search(p, description, re.IGNORECASE) for p in SALARY_PATTERNS)
+        has_salary = bool(job.salary) or any(
+            re.search(p, description, re.IGNORECASE) for p in SALARY_PATTERNS
+        )
         has_next_steps = any(kw in lowered for kw in NEXT_STEPS_KEYWORDS)
         return has_salary and has_next_steps
 
