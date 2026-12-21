@@ -136,7 +136,7 @@ class NaukriScraper(BaseJobScraper):
     def _search_selenium(self, keyword: str, experience: str, location: str) -> List[JobPosting]:
         url = self._build_url(keyword, experience, location)
         try:
-            self._driver.get(url)
+            self._load_selenium_page(url)
         except Exception as exc:
             logger.debug("Naukri Selenium page load issue: %s", exc)
         time.sleep(5)
@@ -225,17 +225,21 @@ class NaukriScraper(BaseJobScraper):
 
             agency = self._detect_agency(company, {})
 
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url,
-                description=description,
-                location=location,
-                posted_days_ago=age,
-                is_agency=agency,
-                agency_name=company if agency else None,
-                raw_metadata=raw_metadata,
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url,
+                    description=description,
+                    location=location,
+                    posted_days_ago=age,
+                    is_agency=agency,
+                    agency_name=company if agency else None,
+                    raw_metadata=raw_metadata,
+                ),
+                source_text=safe_text(card),
+                card=card,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Naukri card parse error: %s", exc)

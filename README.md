@@ -186,7 +186,9 @@ All settings are environment variables; see `.env.example`. Notable ones:
   scraping. The app does not try to evade that. It links to their own search
   pages instead, and users can add any job under **My applications**.
   The old browser scrapers remain **off** unless `ENABLE_LEGACY_SCRAPERS=true`
-  and must not be enabled on a hosted or commercial deployment.
+  and must not be enabled on a hosted or commercial deployment. When on, they
+  also read salary and company ratings from listings, and can pause for you to
+  complete a CAPTCHA or login by hand.
 - **Personal data.** The search page says that resumes are sent to Groq; resumes
   and tailored resumes are not stored. Stored data is the account email, the credit
   ledger, hidden jobs, and saved jobs with their application kits (removing a job

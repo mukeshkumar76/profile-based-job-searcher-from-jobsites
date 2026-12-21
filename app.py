@@ -103,6 +103,7 @@ from utils.job_search import (
     build_search_keywords,
     JOB_SITES,
     external_search_links,
+    filter_jobs_by_market_preferences,
     matches_csv,
     normalise_site,
 )
@@ -392,12 +393,23 @@ with st.sidebar:
             "2-3 jobs are scored per minute."
         ),
     )
-    use_selenium = headless = enable_ats = False
+    use_selenium = headless = manual_challenges = enable_ats = False
+    minimum_company_rating = 0.0
     if ENABLE_LEGACY_SCRAPERS:
         st.subheader("Legacy scrapers")
         st.caption("For private, permitted use only; see README.")
         use_selenium = st.checkbox("Use Selenium", value=True, help="Requires Chrome.")
         headless = st.checkbox("Headless browser", value=True)
+        manual_challenges = st.checkbox(
+            "Pause for manual CAPTCHA/login verification",
+            value=False,
+            help="Opens visible Chrome windows, one site at a time, and waits while you "
+                 "complete a CAPTCHA or login.",
+        )
+        minimum_company_rating = st.slider(
+            "Minimum company rating (out of 5)", min_value=0.0, max_value=5.0, value=0.0, step=0.1,
+            help="0 = off. Jobs without a rating stay in.",
+        )
         enable_ats = st.checkbox("Search-engine ATS cross-check", value=False)
 
 
@@ -413,7 +425,8 @@ def build_config() -> AppConfig:
         groq_model=groq_model,
         platforms=platforms,
         use_selenium=use_selenium,
-        headless=headless,
+        headless=headless and not (manual_challenges and use_selenium),
+        manual_challenge_wait=manual_challenges and use_selenium,
         max_jobs_per_platform=max_jobs,
         enable_ats_cross_check=enable_ats,
         include_remote=include_remote,
@@ -826,6 +839,8 @@ def render_match_card(result: MatchResult, saved_keys: set, scope: str = "") -> 
             facts.append("Via [Himalayas](https://himalayas.app)")
         if job.salary:
             facts.append(f"💰 {_plain(job.salary)}")
+        if job.company_rating is not None:
+            facts.append(f"⭐ {job.company_rating:g}/5 ({_plain(job.company_rating_source)})")
         if experience_label(job):
             facts.append(f"🎓 Asks for {experience_label(job)}")
         if age_label(job):
@@ -1281,6 +1296,10 @@ def run_pipeline(uploaded) -> None:
         )
 
     clean_jobs, ghost_jobs = GhostJobFilter(config).filter(all_jobs, progress_cb=on_filter_progress)
+
+    clean_jobs = filter_jobs_by_market_preferences(
+        clean_jobs, minimum_company_rating=minimum_company_rating
+    )
 
     # Openings that clearly don't suit the candidate should not use up AI scoring.
     clean_jobs, misfit_jobs = split_by_preferences(clean_jobs, profile)

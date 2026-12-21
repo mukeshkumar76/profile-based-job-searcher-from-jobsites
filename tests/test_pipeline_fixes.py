@@ -1,3 +1,5 @@
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -19,6 +21,13 @@ class SalaryPatternTests(unittest.TestCase):
                 job = JobPosting(description=text)
                 self.assertTrue(GhostJobFilter._has_salary_and_next_steps(job))
 
+    def test_board_salary_field_counts_as_salary_signal(self) -> None:
+        job = JobPosting(
+            description="Apply now through the company careers page.",
+            salary_text="₹10-15 LPA",
+        )
+        self.assertTrue(GhostJobFilter._has_salary_and_next_steps(job))
+
 
 class AgeFilterTests(unittest.TestCase):
     def _flags(self, posted_days_ago):
@@ -34,6 +43,22 @@ class AgeFilterTests(unittest.TestCase):
     def test_boundary_and_older_jobs(self) -> None:
         self.assertEqual(self._flags(14), [])
         self.assertEqual(self._flags(15), ["Older than 14 days"])
+
+    def test_older_job_skips_expensive_ats_check(self) -> None:
+        verifier = mock.Mock()
+        job = JobPosting(
+            title="Engineer",
+            company="Acme",
+            posted_days_ago=15,
+        )
+
+        flags = GhostJobFilter(
+            AppConfig(enable_ats_cross_check=True),
+            ats_verifier=verifier,
+        )._evaluate(job)
+
+        self.assertEqual([flag.reason for flag in flags], ["Older than 14 days"])
+        verifier.verify.assert_not_called()
 
 
 class SafeIntTests(unittest.TestCase):
@@ -66,10 +91,9 @@ class MatcherTests(unittest.TestCase):
         progress = []
         jobs = [JobPosting(title="A"), JobPosting(title="B")]
 
-        with mock.patch("core.matcher.time.sleep"):
-            results = matcher.match(
-                UserProfile(), jobs, progress_cb=lambda d, t: progress.append((d, t))
-            )
+        results = matcher.match(
+            UserProfile(), jobs, progress_cb=lambda d, t: progress.append((d, t))
+        )
 
         self.assertEqual([r.job.title for r in results], ["A"])
         self.assertEqual(matcher.failed_count, 1)
@@ -94,6 +118,88 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual(client.smart_score_match.call_count, 7)
         # A single pasted job is scored even when it is a weak match.
         self.assertEqual(matcher.score(UserProfile(), JobPosting(title="Weak")).score, 10)
+
+    def test_scoring_is_parallel_and_callbacks_run_on_caller_thread(self) -> None:
+        barrier = threading.Barrier(2)
+        main_thread = threading.get_ident()
+        callback_threads = []
+        dims = {
+            name: {"score": 90, "detail": ""}
+            for name in (
+                "technical_skills",
+                "project_relevance",
+                "experience_seniority",
+                "domain_expertise",
+                "soft_leadership",
+            )
+        }
+        client = mock.Mock()
+
+        def score_job(_profile_context, _job_context):
+            barrier.wait(timeout=2)
+            return {"dimensions": dims}
+
+        client.smart_score_match.side_effect = score_job
+        matcher = JobMatcher(client, concurrency=2)
+        with mock.patch("core.matcher.MATCH_SCORE_INTERVAL", 0):
+            results = matcher.match(
+                UserProfile(),
+                [JobPosting(title="First"), JobPosting(title="Second")],
+                progress_cb=lambda _done, _total: callback_threads.append(
+                    threading.get_ident()
+                ),
+            )
+
+        self.assertEqual([result.job.title for result in results], ["First", "Second"])
+        self.assertEqual(callback_threads, [main_thread, main_thread])
+
+
+class GhostFilterConcurrencyTests(unittest.TestCase):
+    def test_ats_checks_run_concurrently_and_report_progress_on_caller_thread(self) -> None:
+        lock = threading.Lock()
+        barrier = threading.Barrier(2)
+        active = 0
+        peak_active = 0
+        main_thread = threading.get_ident()
+        callback_threads = []
+
+        class FakeVerifier:
+            def verify(self, _job):
+                nonlocal active, peak_active
+                with lock:
+                    active += 1
+                    peak_active = max(peak_active, active)
+                barrier.wait(timeout=2)
+                time.sleep(0.01)
+                with lock:
+                    active -= 1
+                return None
+
+            def close(self):
+                pass
+
+        jobs = [
+            JobPosting(
+                title=f"Engineer {index}",
+                company="Acme",
+                posted_days_ago=1,
+            )
+            for index in range(2)
+        ]
+        ghost_filter = GhostJobFilter(AppConfig(enable_ats_cross_check=True))
+
+        with mock.patch("core.ghost_job_filter.ATSVerifier", FakeVerifier):
+            clean, ghost = ghost_filter.filter(
+                jobs,
+                progress_cb=lambda _done, _total: callback_threads.append(
+                    threading.get_ident()
+                ),
+            )
+
+        self.assertEqual(clean, jobs)
+        self.assertEqual(ghost, [])
+        self.assertEqual(peak_active, 2)
+        self.assertEqual(callback_threads, [main_thread, main_thread])
 
 
 if __name__ == "__main__":

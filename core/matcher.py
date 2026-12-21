@@ -88,7 +88,6 @@ class JobMatcher:
         safely update Streamlit elements.
         """
         profile_context = profile.to_prompt_context()
-        results: List[MatchResult] = []
         self.failed_count = 0
         self.failed_jobs = []
         limiter = _StartRateLimiter(MATCH_SCORE_INTERVAL)
@@ -100,9 +99,10 @@ class JobMatcher:
         with ThreadPoolExecutor(max_workers=self._concurrency) as pool:
             futures = [pool.submit(task, job) for job in jobs]
             for done, future in enumerate(as_completed(futures), start=1):
-                results.append(future.result())
                 if progress_cb is not None:
                     progress_cb(done, len(jobs))
+        # Input order, so equal scores always sort the same way.
+        results = [future.result() for future in futures]
         # Only keep jobs that meet the minimum match score. This excludes
         # 0-scoring fallbacks (e.g. LLM failures) and weak matches.
         results = [r for r in results if r.score_percent >= MIN_MATCH_SCORE]

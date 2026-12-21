@@ -111,7 +111,7 @@ class IndeedScraper(BaseJobScraper):
     def _search_selenium(self, keyword: str, location: str) -> List[JobPosting]:
         url = self._build_url(keyword, location)
         try:
-            self._driver.get(url)
+            self._load_selenium_page(url)
         except Exception as exc:
             logger.debug("Indeed Selenium page load issue: %s", exc)
         time.sleep(5)
@@ -194,17 +194,21 @@ class IndeedScraper(BaseJobScraper):
                 if desc:
                     description = desc
 
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url,
-                description=description,
-                location=location,
-                posted_days_ago=age,
-                is_agency=agency,
-                agency_name=company if agency else None,
-                raw_metadata={"posted_text": posted_text},
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url,
+                    description=description,
+                    location=location,
+                    posted_days_ago=age,
+                    is_agency=agency,
+                    agency_name=company if agency else None,
+                    raw_metadata={"posted_text": posted_text},
+                ),
+                source_text=safe_text(card),
+                card=card,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Indeed card parse error: %s", exc)

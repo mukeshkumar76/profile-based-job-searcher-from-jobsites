@@ -3,7 +3,11 @@ import io
 import unittest
 
 from core.models import JobPosting, MatchResult, UserProfile
-from utils.job_search import apply_search_preferences, matches_csv
+from utils.job_search import (
+    apply_search_preferences,
+    filter_jobs_by_market_preferences,
+    matches_csv,
+)
 
 
 class SearchPreferenceTests(unittest.TestCase):
@@ -51,6 +55,13 @@ class MatchExportTests(unittest.TestCase):
                 platform="Example",
                 location="Remote",
                 url="https://example.test/job/1",
+                salary_text="₹10-15 LPA",
+                salary_min_lpa=10,
+                salary_max_lpa=15,
+                salary_source="Naukri",
+                company_rating=4.2,
+                company_rating_scale=5,
+                company_rating_source="Glassdoor",
             ),
             score=82,
             justification="Strong skill match",
@@ -66,6 +77,57 @@ class MatchExportTests(unittest.TestCase):
         )
         self.assertEqual(rows[1][4], "82")
         self.assertEqual(rows[1][8], "https://example.test/job/1")
+        self.assertEqual(rows[1][10], "₹10-15 LPA")
+        self.assertEqual(rows[1][13], "Naukri")
+        self.assertEqual(rows[1][14], "4.2")
+        self.assertEqual(rows[1][15], "Glassdoor")
+
+    def test_market_filters_keep_unknown_data_by_default(self) -> None:
+        jobs = [
+            JobPosting(
+                title="A",
+                salary_min_lpa=10,
+                salary_max_lpa=15,
+                company_rating=4.2,
+            ),
+            JobPosting(title="B", salary_min_lpa=5, salary_max_lpa=9, company_rating=4.8),
+            JobPosting(title="C"),
+        ]
+
+        filtered = filter_jobs_by_market_preferences(
+            jobs, minimum_salary_lpa=12, minimum_company_rating=4.0
+        )
+        self.assertEqual([job.title for job in filtered], ["A", "C"])
+
+        filtered = filter_jobs_by_market_preferences(
+            jobs,
+            minimum_salary_lpa=12,
+            minimum_company_rating=4.0,
+            exclude_unknown_salary=True,
+            exclude_unknown_rating=True,
+        )
+        self.assertEqual([job.title for job in filtered], ["A"])
+
+    def test_duplicate_listing_can_fill_missing_market_details(self) -> None:
+        retained = JobPosting(title="Engineer", company="Example")
+        duplicate = JobPosting(
+            title="Engineer",
+            company="Example",
+            salary_text="₹10-15 LPA",
+            salary_min_lpa=10,
+            salary_max_lpa=15,
+            salary_source="Glassdoor",
+            company_rating=4.2,
+            company_rating_scale=5,
+            company_rating_source="Glassdoor",
+        )
+
+        retained.merge_missing_market_details(duplicate)
+
+        self.assertEqual(retained.salary_min_lpa, 10)
+        self.assertEqual(retained.salary_source, "Glassdoor")
+        self.assertEqual(retained.company_rating, 4.2)
+        self.assertEqual(retained.company_rating_source, "Glassdoor")
 
 
 if __name__ == "__main__":

@@ -138,7 +138,7 @@ class GlassdoorScraper(BaseJobScraper):
 
         url = self._build_url(keyword, location)
         try:
-            self._driver.get(url)
+            self._load_selenium_page(url)
         except Exception as exc:
             logger.debug("Glassdoor Selenium page load issue: %s", exc)
 
@@ -340,6 +340,7 @@ class GlassdoorScraper(BaseJobScraper):
 
     def _parse_jsonld(self, item: dict) -> Optional[JobPosting]:
         try:
+            rating_data = item
             # Unwrap __NEXT_DATA__ jobview structure.
             if "jobview" in item and isinstance(item.get("jobview"), dict):
                 jv = item["jobview"]
@@ -397,17 +398,21 @@ class GlassdoorScraper(BaseJobScraper):
 
             agency = self._detect_agency(company)
 
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url,
-                description=description,
-                location=location,
-                posted_days_ago=age,
-                is_agency=agency,
-                agency_name=company if agency else None,
-                raw_metadata=raw_metadata,
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url,
+                    description=description,
+                    location=location,
+                    posted_days_ago=age,
+                    is_agency=agency,
+                    agency_name=company if agency else None,
+                    raw_metadata=raw_metadata,
+                ),
+                source_text=json.dumps(item),
+                structured_data=rating_data,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Glassdoor JSON-LD parse error: %s", exc)
@@ -453,17 +458,21 @@ class GlassdoorScraper(BaseJobScraper):
 
             agency = self._detect_agency(company)
 
-            return JobPosting(
-                title=title,
-                company=company,
-                platform=self.platform_name,
-                url=url,
-                description=description,
-                location=location,
-                posted_days_ago=age,
-                is_agency=agency,
-                agency_name=company if agency else None,
-                raw_metadata={"posted_text": posted_text},
+            return self._enrich_market_details(
+                JobPosting(
+                    title=title,
+                    company=company,
+                    platform=self.platform_name,
+                    url=url,
+                    description=description,
+                    location=location,
+                    posted_days_ago=age,
+                    is_agency=agency,
+                    agency_name=company if agency else None,
+                    raw_metadata={"posted_text": posted_text},
+                ),
+                source_text=safe_text(card),
+                card=card,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Glassdoor card parse error: %s", exc)

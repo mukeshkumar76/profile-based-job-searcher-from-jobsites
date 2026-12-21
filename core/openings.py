@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -25,6 +27,9 @@ from core.storage import Storage
 from utils.job_search import build_search_keywords
 
 logger = logging.getLogger(__name__)
+
+# One visible Chrome window at a time while the user clears CAPTCHAs or logins.
+_MANUAL_CHALLENGE_LOCK = threading.Lock()
 
 # An application with no tracker activity for this long deserves a follow-up.
 FOLLOW_UP_AFTER_DAYS = 7
@@ -53,7 +58,9 @@ def deduplicate_jobs(jobs: List[JobPosting]) -> List[JobPosting]:
     priority = {"employer": 0, "aggregator": 1, "scraped": 2}
     seen: dict[str, JobPosting] = {}
     for job in sorted(jobs, key=lambda j: priority.get(j.source_type, 3)):
-        seen.setdefault(_normalize_key(job), job)
+        kept = seen.setdefault(_normalize_key(job), job)
+        if kept is not job:
+            kept.merge_missing_market_details(job)
     removed = len(jobs) - len(seen)
     if removed:
         logger.info("Deduplication: removed %d duplicates.", removed)
@@ -67,10 +74,12 @@ def _search_one_source(
     platform: str, source_cls, config: AppConfig, profile: UserProfile, storage: Storage
 ):
     started = time.monotonic()
+    verified = platform in SOURCE_REGISTRY
     try:
-        source = source_cls(config, storage) if platform in SOURCE_REGISTRY else source_cls(config)
-        with source:
-            result = source.search(profile)
+        one_at_a_time = config.manual_challenge_wait and not verified
+        with _MANUAL_CHALLENGE_LOCK if one_at_a_time else nullcontext():
+            with source_cls(config, storage) if verified else source_cls(config) as source:
+                result = source.search(profile)
         return platform, result.jobs, result.errors, time.monotonic() - started
     except Exception as exc:  # noqa: BLE001 - never crash the UI
         logger.exception("%s source crashed", platform)

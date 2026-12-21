@@ -392,6 +392,8 @@ MAX_LLM_SCORED_JOBS = int(os.getenv("MAX_LLM_SCORED_JOBS", "20"))
 MATCH_CONCURRENCY = max(1, int(os.getenv("MATCH_CONCURRENCY", "3")))
 # Minimum spacing (seconds) between the starts of successive scoring calls.
 MATCH_SCORE_INTERVAL = float(os.getenv("MATCH_SCORE_INTERVAL", "0.5"))
+# Parallel search-engine ATS cross-checks (legacy scrapers only).
+MAX_CONCURRENT_ATS = min(8, max(1, int(os.getenv("MAX_CONCURRENT_ATS", "4"))))
 GROQ_MAX_TOKENS_KIT = int(os.getenv("GROQ_MAX_TOKENS_KIT", "900"))
 
 # Browser-automation scrapers for Naukri, LinkedIn, Indeed, etc. These sites'
@@ -475,6 +477,9 @@ class AppConfig:
     platforms: List[str] = field(default_factory=list)
     use_selenium: bool = False
     headless: bool = True
+    # Legacy scrapers: wait for the user to finish a CAPTCHA or login in Chrome.
+    manual_challenge_wait: bool = False
+    challenge_wait_seconds: int = 300
     max_jobs_per_platform: int = 15
     # Cross-checks scraped listings against search-engine results; only
     # meaningful for legacy scrapers (verified sources are already proven).
